@@ -8,12 +8,12 @@ Expected to fail: the harness's `assert!(proposed - current <= ...MAXIMUM_STEP_F
 diff --git a/src/lib.rs b/src/lib.rs
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -618,7 +618,7 @@
-             return status::ACCEPTED;
+@@ -673,7 +673,7 @@ pub mod policy {
+         // At most one of the two is non-zero, so each limit sees only its own direction.
+         let forward = proposed_unix_nanoseconds.saturating_sub(current_unix_nanoseconds);
+         let backward = current_unix_nanoseconds.saturating_sub(proposed_unix_nanoseconds);
+-        if forward > MAXIMUM_STEP_FORWARD_NANOSECONDS {
++        if forward > MAXIMUM_STEP_FORWARD_NANOSECONDS + 1 {
+             return status::REFUSED_TOO_FAR_FORWARD;
          }
-         if proposed_nanoseconds > current_nanoseconds {
--            if proposed_nanoseconds - current_nanoseconds > MAXIMUM_STEP_FORWARD_NANOSECONDS {
-+            if proposed_nanoseconds - current_nanoseconds > MAXIMUM_STEP_FORWARD_NANOSECONDS + 1 {
-                 return status::REFUSED_TOO_FAR_FORWARD;
-             }
-         } else if current_nanoseconds - proposed_nanoseconds > MAXIMUM_STEP_BACKWARD_NANOSECONDS {
+         if backward > MAXIMUM_STEP_BACKWARD_NANOSECONDS {

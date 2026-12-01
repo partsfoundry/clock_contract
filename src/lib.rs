@@ -1,7 +1,7 @@
 //! The wall-clock contract (reading the clock is a page, setting it is a page you may write,
 //! proposing is an endpoint): the clock page's layout, the propose protocol and the policy the
-//! service applies, defined once for the clock service, its readers, the standard library's
-//! platform abstraction layer and the tests.
+//! service applies, defined once for the clock service, its readers, a standard library's time
+//! support and the tests.
 //!
 //! Reading is a read-only mapping of [`ClockPage`] plus the monotonic counter, setting is a
 //! read/write mapping of the same page, and proposing is an endpoint [`policy::decide`] answers.
@@ -52,7 +52,6 @@ fn spin_hint() {
     core::hint::spin_loop();
 }
 
-/// (`NANOSECONDS_PER_SECOND`, the unit-symbol ruling of 2026-10-27, which names this one definition.)
 /// Nanoseconds in a second, the conversion every reader does exactly once.
 #[doc(alias = "nanoseconds per second")]
 pub const NANOSECONDS_PER_SECOND: u64 = 1_000_000_000;
@@ -89,17 +88,17 @@ pub const fn wall_nanoseconds(offset_nanoseconds: u64, monotonic_nanoseconds: u6
     offset_nanoseconds.saturating_add(monotonic_nanoseconds)
 }
 
-/// The offset that makes `monotonic_nanoseconds` read as `wall_nanoseconds`: what the clock service writes
-/// when it learns the time. The inverse of [`wall_nanoseconds`].
+/// The offset that makes `monotonic_nanoseconds` read as `unix_nanoseconds`: what the clock service
+/// writes when it learns the time. The inverse of [`wall_nanoseconds`].
 ///
-/// A `monotonic_nanoseconds` past `wall_nanoseconds` saturates to an offset of zero, and
+/// A `monotonic_nanoseconds` past `unix_nanoseconds` saturates to an offset of zero, and
 /// [`wall_nanoseconds`] then reads as uptime since the epoch, which is the reading this crate
 /// exists to prevent. [`policy::is_plausible`] makes that unreachable for a proposal or a real-time
 /// clock (RTC) reading, since a plausible wall time exceeds any uptime a machine has, but
 /// [`ClockPage::publish`] accepts any offset from a holder of the set authority, so such a caller
 /// owns the check.
-pub const fn offset_for(wall_nanoseconds: u64, monotonic_nanoseconds: u64) -> u64 {
-    wall_nanoseconds.saturating_sub(monotonic_nanoseconds)
+pub const fn offset_for(unix_nanoseconds: u64, monotonic_nanoseconds: u64) -> u64 {
+    unix_nanoseconds.saturating_sub(monotonic_nanoseconds)
 }
 
 // ================================================================================================
@@ -156,19 +155,28 @@ pub const VERSION: u32 = 1;
 /// programs keeps the table of ids and holds it to that rule.
 pub const INTERFACE_ID: u64 = 8;
 
-/// The words the clock page uses: seven, in the order the word indices below list them. The rest of
-/// the frame is reserved and must read as zero: a future field is a new index here, and an old
-/// reader that never learned about it is unaffected.
+/// The words the clock page uses: seven, at the indices [`MAGIC_WORD_INDEX`],
+/// [`PUBLISH_WORD_INDEX`], [`CLAIM_WORD_INDEX`], [`STATE_WORD_INDEX`] and [`OFFSET_WORD_INDEX`]
+/// give. The rest of the frame is reserved and must read as zero: a future field is a new index,
+/// and an old reader that never learned about it is unaffected.
 pub const WORDS: usize = 7;
 
 // The layout, one list rather than seven scattered offsets. Word 0 is the magic, word 1 the publish
 // count, word 2 the writers' claim, then two copies of the state and the offset: copy 0 in words 3
-// and 4, copy 1 in words 5 and 6. The publish count's low bit names the copy readers use.
-const MAGIC_WORD_INDEX: usize = 0;
-const PUBLISH_WORD_INDEX: usize = 1;
-const CLAIM_WORD_INDEX: usize = 2;
-const STATE_WORD_INDEX: [usize; 2] = [3, 5];
-const OFFSET_WORD_INDEX: [usize; 2] = [4, 6];
+// and 4, copy 1 in words 5 and 6. The publish count's low bit names the copy readers use. A word's
+// byte offset in the page is its index times eight.
+
+/// The index of the page's word that holds [`MAGIC`]: word 0.
+pub const MAGIC_WORD_INDEX: usize = 0;
+/// The index of the publish count: word 1. A reader loads it before and after it reads a copy, and
+/// its low bit names the copy readers use.
+pub const PUBLISH_WORD_INDEX: usize = 1;
+/// The index of the writers' claim: word 2. No reader looks at it.
+pub const CLAIM_WORD_INDEX: usize = 2;
+/// The indices of the state of copy 0 and of copy 1: words 3 and 5.
+pub const STATE_WORD_INDEX: [usize; 2] = [3, 5];
+/// The indices of the offset of copy 0 and of copy 1: words 4 and 6.
+pub const OFFSET_WORD_INDEX: [usize; 2] = [4, 6];
 
 /// The claim word's two values. A writer moves it from free to held with a compare-exchange before
 /// it touches anything else, and back to free once its publish is visible. No reader looks at it.
@@ -181,12 +189,13 @@ const fn copy_for(generation: u64) -> usize {
 }
 
 /// What a reader gets out of the page in one consistent look.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Reading::default()` is the unknown reading, the one a zeroed page gives: [`state::UNKNOWN`],
+/// an offset of zero and a generation of zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Reading {
     /// One of [`state`]'s values.
     pub state: u64,
-    /// (`offset_nanoseconds`, a standard-library overlay, which reads this field from its generated
-    /// copy of this file.)
     /// Wall-clock nanoseconds at monotonic zero. Meaningless unless [`state::is_known`].
     #[doc(alias = "offset in nanoseconds")]
     pub offset_nanoseconds: u64,
@@ -194,6 +203,42 @@ pub struct Reading {
     /// reader that cares whether the clock stepped under it (a log, a cache with an expiry)
     /// compares this across two readings instead of comparing timestamps and guessing.
     pub generation: u64,
+}
+
+impl Reading {
+    /// The wall-clock time this reading gives at `monotonic_nanoseconds`, as a [`Duration`] since
+    /// the Unix epoch, or `None` when the state says the clock is unknown. The sum saturates, as
+    /// [`wall_nanoseconds`] does.
+    ///
+    /// [`Duration`]: core::time::Duration
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use clock_contract::{NANOSECONDS_PER_SECOND, Reading, state};
+    ///
+    /// let reading = Reading {
+    ///     state: state::SYNCHRONIZED,
+    ///     offset_nanoseconds: 1_800_000_000 * NANOSECONDS_PER_SECOND,
+    ///     generation: 1,
+    /// };
+    /// let now = reading.since_unix_epoch(5 * NANOSECONDS_PER_SECOND);
+    /// assert_eq!(now.map(|time| time.as_secs()), Some(1_800_000_005));
+    /// assert_eq!(Reading::default().since_unix_epoch(5), None);
+    /// ```
+    pub const fn since_unix_epoch(
+        &self,
+        monotonic_nanoseconds: u64,
+    ) -> Option<core::time::Duration> {
+        if state::is_known(self.state) {
+            Some(core::time::Duration::from_nanos(wall_nanoseconds(
+                self.offset_nanoseconds,
+                monotonic_nanoseconds,
+            )))
+        } else {
+            None
+        }
+    }
 }
 
 /// **The clock page**, as seen through one process's mapping of it. Readers are many, writers are
@@ -231,6 +276,14 @@ pub struct Reading {
 pub struct ClockPage {
     base: *const AtomicU64,
 }
+
+// `ClockPage::new` turns a `u64` address into a pointer, which keeps every bit only where a pointer
+// is 64 bits wide. A 32-bit target with 64-bit atomics would otherwise build and drop the address's
+// high half.
+const _: () = assert!(
+    usize::BITS == u64::BITS,
+    "clock_contract needs 64-bit pointers: ClockPage::new takes a 64-bit address",
+);
 
 // SAFETY: the whole point of the page is that several address spaces share it; every access below
 // goes through atomics, so there is no non-atomic aliasing to protect against.
@@ -567,8 +620,8 @@ pub mod policy {
         unix_nanoseconds >= NOT_BEFORE_NANOSECONDS && unix_nanoseconds < NOT_AFTER_NANOSECONDS
     }
 
-    /// **The decision.** `current_state` and `current_nanoseconds` are what the clock believes now;
-    /// `proposed_nanoseconds` is what the proposer asked for. The answer is one of [`status`]'s codes.
+    /// **The decision.** `current_state` and `current_unix_nanoseconds` are what the clock believes
+    /// now; `proposed_unix_nanoseconds` is what the proposer asked for. The answer is one of [`status`]'s codes.
     ///
     /// The bootstrap case is the interesting one: when the clock is [`state::UNKNOWN`] there is
     /// nothing to step *from*, so a plausible proposal is accepted outright. That is not a hole,
@@ -608,20 +661,22 @@ pub mod policy {
     /// ```
     pub const fn decide(
         current_state: u64,
-        current_nanoseconds: u64,
-        proposed_nanoseconds: u64,
+        current_unix_nanoseconds: u64,
+        proposed_unix_nanoseconds: u64,
     ) -> u64 {
-        if !is_plausible(proposed_nanoseconds) {
+        if !is_plausible(proposed_unix_nanoseconds) {
             return status::REFUSED_IMPLAUSIBLE;
         }
         if !state::is_known(current_state) {
             return status::ACCEPTED;
         }
-        if proposed_nanoseconds > current_nanoseconds {
-            if proposed_nanoseconds - current_nanoseconds > MAXIMUM_STEP_FORWARD_NANOSECONDS {
-                return status::REFUSED_TOO_FAR_FORWARD;
-            }
-        } else if current_nanoseconds - proposed_nanoseconds > MAXIMUM_STEP_BACKWARD_NANOSECONDS {
+        // At most one of the two is non-zero, so each limit sees only its own direction.
+        let forward = proposed_unix_nanoseconds.saturating_sub(current_unix_nanoseconds);
+        let backward = current_unix_nanoseconds.saturating_sub(proposed_unix_nanoseconds);
+        if forward > MAXIMUM_STEP_FORWARD_NANOSECONDS {
+            return status::REFUSED_TOO_FAR_FORWARD;
+        }
+        if backward > MAXIMUM_STEP_BACKWARD_NANOSECONDS {
             return status::REFUSED_TOO_FAR_BACKWARD;
         }
         status::ACCEPTED
@@ -635,10 +690,10 @@ pub mod policy {
 
 /// **Which RTC the machine has**, discovered from the device tree's `compatible` (or, on `x86_64`,
 /// the complementary metal-oxide-semiconductor (CMOS) clock behind two fixed I/O ports) and passed
-/// to the clock service at spawn.
+/// to the clock service when it starts.
 ///
-/// The service could have keyed the register layout off `target_arch`, which is what the console
-/// driver does for its universal asynchronous receiver-transmitter (UART). It does not, because the
+/// The service could have keyed the register layout off `target_arch`, which a serial console driver
+/// can do for its universal asynchronous receiver-transmitter (UART). It does not, because the
 /// RTC is where that shortcut runs out: the VisionFive 2 is riscv64 and has neither of these
 /// devices, so a driver keyed on the instruction set would compile clean and read garbage on the
 /// first real board. The binding is what the driver actually knows how to drive, so the binding is
@@ -1042,6 +1097,42 @@ mod tests {
             );
         });
         assert_eq!(WORDS, 7);
+        assert_eq!(MAGIC_WORD_INDEX, 0);
+        assert_eq!(PUBLISH_WORD_INDEX, 1);
+        assert_eq!(CLAIM_WORD_INDEX, 2);
+        assert_eq!(STATE_WORD_INDEX, [3, 5]);
+        assert_eq!(OFFSET_WORD_INDEX, [4, 6]);
+    }
+
+    #[test]
+    fn the_default_reading_is_the_one_a_zeroed_page_gives() {
+        let frame = [const { AtomicU64::new(0) }; WORDS];
+        with_page(&frame, |page| assert_eq!(page.read(), Reading::default()));
+        assert_eq!(Reading::default().since_unix_epoch(NOW), None);
+    }
+
+    #[test]
+    fn a_known_reading_converts_to_a_duration_since_the_epoch() {
+        for known in [state::REAL_TIME_CLOCK, state::SET, state::SYNCHRONIZED] {
+            let reading = Reading {
+                state: known,
+                offset_nanoseconds: NOW,
+                generation: 3,
+            };
+            assert_eq!(
+                reading.since_unix_epoch(1_500),
+                Some(core::time::Duration::from_nanos(NOW + 1_500))
+            );
+            // The sum saturates rather than wraps.
+            let far = Reading {
+                offset_nanoseconds: u64::MAX,
+                ..reading
+            };
+            assert_eq!(
+                far.since_unix_epoch(1),
+                Some(core::time::Duration::from_nanos(u64::MAX))
+            );
+        }
     }
 
     /// The request word is a wire format shared with the clock service at runtime; `req` and `operation`
