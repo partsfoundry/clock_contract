@@ -6,14 +6,15 @@ proposal one nanosecond past the largest allowed step is accepted.
 Expected to fail: the harness's `assert!(proposed - current <= ...MAXIMUM_STEP_FORWARD_NANOSECONDS)`.
 
 diff --git a/src/lib.rs b/src/lib.rs
+index 2b3b858..a008e4c 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -673,7 +673,7 @@ pub mod policy {
+@@ -766,7 +766,7 @@ pub mod policy {
          // At most one of the two is non-zero, so each limit sees only its own direction.
          let forward = proposed_unix_nanoseconds.saturating_sub(current_unix_nanoseconds);
          let backward = current_unix_nanoseconds.saturating_sub(proposed_unix_nanoseconds);
 -        if forward > MAXIMUM_STEP_FORWARD_NANOSECONDS {
 +        if forward > MAXIMUM_STEP_FORWARD_NANOSECONDS + 1 {
-             return status::REFUSED_TOO_FAR_FORWARD;
+             return Status::REFUSED_TOO_FAR_FORWARD;
          }
          if backward > MAXIMUM_STEP_BACKWARD_NANOSECONDS {

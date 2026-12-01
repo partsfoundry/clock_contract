@@ -110,28 +110,47 @@ pub const fn offset_for(unix_nanoseconds: u64, monotonic_nanoseconds: u64) -> u6
 /// A clock that does not know the time must say so instead of guessing. A machine with no real-time clock (RTC), or
 /// with an RTC reporting something impossible, must say so; confidently reporting 1970 plus uptime
 /// is the failure, because the caller cannot tell it from a real answer.
-pub mod state {
+///
+/// It is the page's state word as written: a value this crate does not name survives a read and
+/// reads as known, since only [`State::UNKNOWN`] says the clock does not know.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct State(u64);
+
+impl State {
     /// **The wall clock is unknown.** No clock page, no clock service, an RTC that is absent, or an
-    /// RTC whose reading failed [`super::policy::is_plausible`]. The offset is meaningless and must
+    /// RTC whose reading failed [`policy::is_plausible`]. The offset is meaningless and must
     /// not be used. This is also what a zeroed page reads as, so a page nobody has published to is
     /// honest by default rather than by initialization.
-    pub const UNKNOWN: u64 = 0;
+    pub const UNKNOWN: Self = Self(0);
     /// Set once at startup from the hardware real-time clock (RTC). As good as the battery-backed clock on the board,
     /// which on QEMU is the host's clock and on a real board is whatever the coin cell managed.
     #[doc(alias = "RTC")]
-    pub const REAL_TIME_CLOCK: u64 = 1;
+    pub const REAL_TIME_CLOCK: Self = Self(1);
     /// Set outright by an authority holding the page read/write: an operator, or the service's own
     /// startup on a machine where that is the only source.
-    pub const SET: u64 = 2;
+    pub const SET: Self = Self(2);
     /// Set from a **proposal the service accepted**, which is where a network time client's work
-    /// lands. Distinguished from [`SET`] because "an external source I bounded" and "a human told
+    /// lands. Distinguished from [`SET`](Self::SET) because "an external source I bounded" and "a human told
     /// me" are different provenance, and the difference is exactly what a caller deciding whether
     /// to trust a certificate expiry wants.
-    pub const SYNCHRONIZED: u64 = 3;
+    pub const SYNCHRONIZED: Self = Self(3);
 
-    /// Whether a state means the machine actually knows the time.
-    pub const fn is_known(state: u64) -> bool {
-        state != UNKNOWN
+    /// Whether this state means the machine actually knows the time.
+    pub const fn is_known(self) -> bool {
+        self.0 != Self::UNKNOWN.0
+    }
+}
+
+impl From<u64> for State {
+    fn from(word: u64) -> Self {
+        Self(word)
+    }
+}
+
+impl From<State> for u64 {
+    fn from(state: State) -> u64 {
+        state.0
     }
 }
 
@@ -150,8 +169,8 @@ pub const MAGIC_WORD: u64 = u64::from_ne_bytes(MAGIC);
 
 /// This interface's version, 1.0: the breaking part in bits 31 to 16, the additions part in bits 15
 /// to 0, held at zero, so any change a peer can see raises the breaking part. It covers every
-/// number a second party compiles in: the page's seven-word layout and [`MAGIC`], the [`state`]
-/// values, the [`propose`] request word and operations, the [`status`] codes, the [`policy`]
+/// number a second party compiles in: the page's seven-word layout and [`MAGIC`], the [`State`]
+/// values, the [`request`] word and its [`Operation`]s, the [`Status`] values, the [`policy`]
 /// bounds and the [`real_time_clock`] sources. `VERSION` rides in no message and on no page, only
 /// in the pair a program declares. A break raises the breaking part and re-mints the magic's
 /// digits in one change, which the changelog records.
@@ -201,13 +220,13 @@ const fn copy_for(generation: u64) -> usize {
 
 /// What a reader gets out of the page in one consistent look.
 ///
-/// `Reading::default()` is the unknown reading, the one a zeroed page gives: [`state::UNKNOWN`],
+/// `Reading::default()` is the unknown reading, the one a zeroed page gives: [`State::UNKNOWN`],
 /// an offset of zero and a generation of zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Reading {
-    /// One of [`state`]'s values.
-    pub state: u64,
-    /// Wall-clock nanoseconds at monotonic zero. Meaningless unless [`state::is_known`].
+    /// One of [`State`]'s values.
+    pub state: State,
+    /// Wall-clock nanoseconds at monotonic zero. Meaningless unless [`State::is_known`].
     #[doc(alias = "offset in nanoseconds")]
     pub offset_nanoseconds: u64,
     /// How many times the page has been published to: the publish count this reading came with. A
@@ -226,10 +245,10 @@ impl Reading {
     /// # Examples
     ///
     /// ```
-    /// use clock_contract::{NANOSECONDS_PER_SECOND, Reading, state};
+    /// use clock_contract::{NANOSECONDS_PER_SECOND, Reading, State};
     ///
     /// let reading = Reading {
-    ///     state: state::SYNCHRONIZED,
+    ///     state: State::SYNCHRONIZED,
     ///     offset_nanoseconds: 1_800_000_000 * NANOSECONDS_PER_SECOND,
     ///     generation: 1,
     /// };
@@ -241,7 +260,7 @@ impl Reading {
         &self,
         monotonic_nanoseconds: u64,
     ) -> Option<core::time::Duration> {
-        if state::is_known(self.state) {
+        if self.state.is_known() {
             Some(core::time::Duration::from_nanos(wall_nanoseconds(
                 self.offset_nanoseconds,
                 monotonic_nanoseconds,
@@ -288,14 +307,6 @@ pub struct ClockPage {
     base: *const AtomicU64,
 }
 
-// `ClockPage::new` turns a `u64` address into a pointer, which keeps every bit only where a pointer
-// is 64 bits wide. A 32-bit target with 64-bit atomics would otherwise build and drop the address's
-// high half.
-const _: () = assert!(
-    usize::BITS == u64::BITS,
-    "clock_contract needs 64-bit pointers: ClockPage::new takes a 64-bit address",
-);
-
 // SAFETY: the whole point of the page is that several address spaces share it; every access below
 // goes through atomics, so there is no non-atomic aliasing to protect against.
 unsafe impl Send for ClockPage {}
@@ -303,22 +314,21 @@ unsafe impl Send for ClockPage {}
 unsafe impl Sync for ClockPage {}
 
 impl ClockPage {
-    /// Name the clock page mapped at `virtual_address`. The parameter is an address, not a
-    /// pointer: it arrives as a `u64`, the way a loader hands a mapping to a program.
+    /// Name the clock page mapped at `page`. The clock page has no safe reader over its bytes:
+    /// writers publish while readers read, so every access is one of the page's atomic loads and
+    /// stores, through this pointer.
     ///
     /// # Safety
     ///
-    /// `virtual_address` must be a mapped, 8-byte-aligned frame that is the clock page (or, for a writer about
+    /// `page` must point at a mapped, 8-byte-aligned frame that is the clock page (or, for a writer about
     /// to call [`initialize`](Self::initialize), a zeroed frame that is about to become one), and
     /// it must stay mapped for as long as this value is used. Read-only is enough for
     /// [`read`](Self::read); [`publish`](Self::publish) and [`initialize`](Self::initialize) need
     /// it mapped read/write, and calling them on a read-only mapping faults the caller, which is
     /// the correct outcome: a process without the set authority cannot set the clock, and finds out
     /// immediately.
-    pub const unsafe fn new(virtual_address: u64) -> Self {
-        ClockPage {
-            base: virtual_address as *const AtomicU64,
-        }
+    pub const unsafe fn new(page: *const [AtomicU64; WORDS]) -> Self {
+        ClockPage { base: page.cast() }
     }
 
     fn word(&self, i: usize) -> &AtomicU64 {
@@ -370,7 +380,7 @@ impl ClockPage {
             .store(CLAIM_FREE, Ordering::Relaxed);
         for copy in 0..2 {
             self.word(STATE_WORD_INDEX[copy])
-                .store(state::UNKNOWN, Ordering::Relaxed);
+                .store(State::UNKNOWN.0, Ordering::Relaxed);
             self.word(OFFSET_WORD_INDEX[copy])
                 .store(0, Ordering::Relaxed);
         }
@@ -380,13 +390,13 @@ impl ClockPage {
     }
 
     /// One consistent look at the page. Never blocks a writer, never waits on one, and never
-    /// fails: a page without the magic reads as [`state::UNKNOWN`], which is the truth about a
+    /// fails: a page without the magic reads as [`State::UNKNOWN`], which is the truth about a
     /// frame nobody has published to.
     ///
     /// It loops only while publishes finish during its own look, which a stopped writer cannot do.
     pub fn read(&self) -> Reading {
         const UNKNOWN: Reading = Reading {
-            state: state::UNKNOWN,
+            state: State::UNKNOWN,
             offset_nanoseconds: 0,
             generation: 0,
         };
@@ -408,7 +418,7 @@ impl ClockPage {
         // count names holds at least the pair that publish wrote.
         let generation = self.word(PUBLISH_WORD_INDEX).load(Ordering::Acquire);
         let copy = copy_for(generation);
-        let state = self.word(STATE_WORD_INDEX[copy]).load(Ordering::Relaxed);
+        let state = State(self.word(STATE_WORD_INDEX[copy]).load(Ordering::Relaxed));
         let offset_nanoseconds = self.word(OFFSET_WORD_INDEX[copy]).load(Ordering::Relaxed);
         // Keep the two data loads above the second load of the count. Without it the compiler or
         // the machine may move them after it, and the check would validate nothing.
@@ -437,7 +447,7 @@ impl ClockPage {
     ///
     /// Waits while another writer holds the claim, and never makes a reader wait. Returns the new
     /// generation.
-    pub fn publish(&self, new_state: u64, offset_nanoseconds: u64) -> u64 {
+    pub fn publish(&self, new_state: State, offset_nanoseconds: u64) -> u64 {
         self.claim();
         let generation = self.fill(new_state, offset_nanoseconds);
         self.flip(generation);
@@ -464,7 +474,7 @@ impl ClockPage {
 
     /// Write the pair into the copy readers are not using, and return the generation it is for.
     /// The caller holds the claim.
-    fn fill(&self, new_state: u64, offset_nanoseconds: u64) -> u64 {
+    fn fill(&self, new_state: State, offset_nanoseconds: u64) -> u64 {
         // Relaxed: only a claim holder stores the count, and the claim's acquire already made the
         // last holder's store visible here.
         let generation = self
@@ -482,7 +492,7 @@ impl ClockPage {
         // PAIR: the reader's `fence(Ordering::Acquire)` in `read_once`.
         fence(Ordering::Release);
         self.word(STATE_WORD_INDEX[copy])
-            .store(new_state, Ordering::Relaxed);
+            .store(new_state.0, Ordering::Relaxed);
         self.word(OFFSET_WORD_INDEX[copy])
             .store(offset_nanoseconds, Ordering::Relaxed);
         generation
@@ -512,63 +522,134 @@ impl ClockPage {
 // The propose protocol: two words out, two words back, over one endpoint.
 // ================================================================================================
 
-/// **The propose protocol** (a proposer → the clock service), spoken over an endpoint `CALL`.
+/// Where the opcode sits in a request's first word: bits 63 to 56. The low 56 bits are reserved,
+/// sent as zero, and the service refuses a request that sets any of them.
+pub const OPERATION_SHIFT: u32 = 56;
+
+/// **An operation of the propose protocol** (a proposer to the clock service), spoken over an
+/// endpoint `CALL`: the opcode in the top byte of the request's first word.
 ///
 /// Deliberately tiny, and deliberately **not** a way to set the clock. Everything that arrives here
 /// is a request the service is free to refuse, which is what makes the endpoint safe to hand to a
 /// network time client: a compromised one can lie inside [`policy`]'s bounds and can do nothing
-/// else at all.
-pub mod propose {
-    /// Where the opcode sits in the first `CALL` word: bits 63:56: the opcode occupies the top
-    /// byte of the first word, and the low 56 bits are the request's to use.
-    pub const OPERATION_SHIFT: u32 = 56;
+/// else at all. A value this crate does not name survives [`operation`] and
+/// [`Operation::decode`], so the service can answer it as unknown.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Operation(u8);
 
-    /// Build a request's first word. The opcode is one byte: a larger `operation` loses its high
-    /// bits, which a debug build refuses.
-    pub const fn request(operation: u64) -> u64 {
-        debug_assert!(operation < 256);
-        operation << OPERATION_SHIFT
-    }
-
-    /// The opcode of a request word. The low 56 bits are the request's to use, and nothing says
-    /// they are zero, so this discards them.
-    pub const fn operation(word: u64) -> u64 {
-        word >> OPERATION_SHIFT
-    }
-
-    /// `CALL(request(PROPOSE), proposed_unix_nanoseconds)`. Ask the service to move the wall clock to
-    /// `proposed_unix_nanoseconds`. Reply `r0` is one of the `status` codes and `r1` is
-    /// the wall-clock nanoseconds in force afterwards (0 when the state is unknown), so a proposer
+impl Operation {
+    /// `CALL(request(Operation::PROPOSE), proposed_unix_nanoseconds)`. Ask the service to move the
+    /// wall clock to `proposed_unix_nanoseconds`. Reply `r0` is a [`Status`] and `r1` is the
+    /// wall-clock nanoseconds in force afterwards (0 when the state is unknown), so a proposer
     /// learns what happened without needing a read mapping.
-    pub const PROPOSE: u64 = 1;
+    pub const PROPOSE: Self = Self(1);
 
-    /// `CALL(request(STATE), 0)`. Ask what the clock knows. Reply `r0` is a [`state`](super::state)
-    /// value and `r1` the wall-clock nanoseconds now (0 when unknown).
+    /// `CALL(request(Operation::STATE), 0)`. Ask what the clock knows. Reply `r0` is a [`State`]
+    /// and `r1` the wall-clock nanoseconds now (0 when unknown). The second word is reserved and
+    /// sent as zero.
     ///
     /// Redundant for anyone holding the page, and that is fine: a proposer is exactly the process
     /// that may hold the endpoint and no mapping, and it has to know whether the clock is unknown
     /// (in which case its proposal bootstraps) or already running (in which case a step applies).
-    pub const STATE: u64 = 2;
+    pub const STATE: Self = Self(2);
+
+    /// The operation of a request's first word, refusing a word that sets any reserved bit.
+    ///
+    /// # Errors
+    ///
+    /// [`ReservedBitsSet`] when any of the low 56 bits is set. It carries those bits.
+    pub const fn decode(request_word: u64) -> Result<Self, ReservedBitsSet> {
+        let reserved_bits = request_word & ((1 << OPERATION_SHIFT) - 1);
+        if reserved_bits != 0 {
+            return Err(ReservedBitsSet { reserved_bits });
+        }
+        Ok(operation(request_word))
+    }
 }
 
-/// The reply's first word for a [`propose::PROPOSE`]. Not an errno space: this contract has no
-/// Portable Operating System Interface (POSIX) behind it, and every refusal here is a policy answer
-/// rather than a failure.
-pub mod status {
-    /// The proposal was applied. The clock is now [`super::state::SYNCHRONIZED`].
-    pub const ACCEPTED: u64 = 0;
-    /// Outside the sanity window entirely: [`super::policy::is_plausible`] says no machine running
+impl From<u8> for Operation {
+    fn from(opcode: u8) -> Self {
+        Self(opcode)
+    }
+}
+
+impl From<Operation> for u8 {
+    fn from(operation: Operation) -> u8 {
+        operation.0
+    }
+}
+
+impl From<Operation> for u64 {
+    fn from(operation: Operation) -> u64 {
+        operation.0 as u64
+    }
+}
+
+/// Build a request's first word: the opcode in the top byte, and the reserved bits zero.
+pub const fn request(operation: Operation) -> u64 {
+    (operation.0 as u64) << OPERATION_SHIFT
+}
+
+/// The opcode of a request word, whatever its reserved bits hold. [`Operation::decode`] is the
+/// reader that refuses a set reserved bit.
+pub const fn operation(word: u64) -> Operation {
+    Operation((word >> OPERATION_SHIFT) as u8)
+}
+
+/// A request word set a reserved bit, which a service refuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct ReservedBitsSet {
+    /// The reserved bits the word set, in their places.
+    pub reserved_bits: u64,
+}
+
+impl core::fmt::Display for ReservedBitsSet {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            formatter,
+            "the request word sets reserved bits {:#x}",
+            self.reserved_bits
+        )
+    }
+}
+
+impl core::error::Error for ReservedBitsSet {}
+
+/// The reply's first word for an [`Operation::PROPOSE`]. Every refusal here is a policy answer
+/// rather than a failure. A value this crate does not name survives a read.
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Status(u64);
+
+impl Status {
+    /// The proposal was applied. The clock is now [`State::SYNCHRONIZED`].
+    pub const ACCEPTED: Self = Self(0);
+    /// Outside the sanity window entirely: [`policy::is_plausible`] says no machine running
     /// this code is at that instant. A proposal of 1970, or of 2038, lands here.
-    pub const REFUSED_IMPLAUSIBLE: u64 = 1;
-    /// Plausible in the absolute, but more than [`super::policy::MAXIMUM_STEP_FORWARD_NANOSECONDS`] ahead
+    pub const REFUSED_IMPLAUSIBLE: Self = Self(1);
+    /// Plausible in the absolute, but more than [`policy::MAXIMUM_STEP_FORWARD_NANOSECONDS`] ahead
     /// of what the clock already believes.
-    pub const REFUSED_TOO_FAR_FORWARD: u64 = 2;
-    /// Plausible in the absolute, but more than [`super::policy::MAXIMUM_STEP_BACKWARD_NANOSECONDS`]
+    pub const REFUSED_TOO_FAR_FORWARD: Self = Self(2);
+    /// Plausible in the absolute, but more than [`policy::MAXIMUM_STEP_BACKWARD_NANOSECONDS`]
     /// behind what the clock already believes. The asymmetry with forward is deliberate; see
-    /// [`policy`](super::policy).
-    pub const REFUSED_TOO_FAR_BACKWARD: u64 = 3;
+    /// [`policy`].
+    pub const REFUSED_TOO_FAR_BACKWARD: Self = Self(3);
     /// The request was not one this contract defines.
-    pub const BAD_REQUEST: u64 = 4;
+    pub const BAD_REQUEST: Self = Self(4);
+}
+
+impl From<u64> for Status {
+    fn from(word: u64) -> Self {
+        Self(word)
+    }
+}
+
+impl From<Status> for u64 {
+    fn from(status: Status) -> u64 {
+        status.0
+    }
 }
 
 // ================================================================================================
@@ -584,7 +665,7 @@ pub mod status {
 /// costs nothing, because the authority was never secrecy about the bounds; it is that the
 /// proposer cannot write the page.
 pub mod policy {
-    use super::{state, status};
+    use super::{State, Status};
 
     /// **The build-era floor: 2026-01-01T00:00:00Z.** No machine running this code existed before
     /// it, so any claimed time below this is wrong no matter who said it.
@@ -626,16 +707,16 @@ pub mod policy {
 
     /// Whether an absolute instant is one a machine running this code could be at. The sanity
     /// window, applied to an RTC reading as well as to a proposal: an RTC that fails this is an RTC
-    /// the service refuses to believe, and the clock stays [`state::UNKNOWN`] rather than becoming
+    /// the service refuses to believe, and the clock stays [`State::UNKNOWN`] rather than becoming
     /// confidently wrong.
     pub const fn is_plausible(unix_nanoseconds: u64) -> bool {
         unix_nanoseconds >= NOT_BEFORE_NANOSECONDS && unix_nanoseconds < NOT_AFTER_NANOSECONDS
     }
 
     /// **The decision.** `current_state` and `current_unix_nanoseconds` are what the clock believes
-    /// now; `proposed_unix_nanoseconds` is what the proposer asked for. The answer is one of [`status`]'s codes.
+    /// now; `proposed_unix_nanoseconds` is what the proposer asked for. The answer is one of [`Status`]'s values.
     ///
-    /// The bootstrap case is the interesting one: when the clock is [`state::UNKNOWN`] there is
+    /// The bootstrap case is the interesting one: when the clock is [`State::UNKNOWN`] there is
     /// nothing to step *from*, so a plausible proposal is accepted outright. That is not a hole,
     /// because a machine that does not know the time has no belief for a step limit to protect;
     /// the sanity window is the only guard that means anything, and it is applied.
@@ -645,53 +726,53 @@ pub mod policy {
     /// A compromised time client can lie inside these bounds and do nothing else:
     ///
     /// ```
-    /// use clock_contract::{NANOSECONDS_PER_SECOND, policy, state, status};
+    /// use clock_contract::{NANOSECONDS_PER_SECOND, State, Status, policy};
     ///
     /// let now = 1_800_000_000 * NANOSECONDS_PER_SECOND;
     ///
     /// // A small correction, in either direction, is what a time client is for.
-    /// assert_eq!(policy::decide(state::SYNCHRONIZED, now, now + NANOSECONDS_PER_SECOND / 2), status::ACCEPTED);
+    /// assert_eq!(policy::decide(State::SYNCHRONIZED, now, now + NANOSECONDS_PER_SECOND / 2), Status::ACCEPTED);
     ///
     /// // Walking the clock past a certificate expiry in one step is the classic attack.
     /// assert_eq!(
-    ///     policy::decide(state::SYNCHRONIZED, now, now + 2 * policy::MAXIMUM_STEP_FORWARD_NANOSECONDS),
-    ///     status::REFUSED_TOO_FAR_FORWARD,
+    ///     policy::decide(State::SYNCHRONIZED, now, now + 2 * policy::MAXIMUM_STEP_FORWARD_NANOSECONDS),
+    ///     Status::REFUSED_TOO_FAR_FORWARD,
     /// );
     ///
     /// // And the tighter half: a second forward is fine, a second and a half backward is not.
-    /// assert_eq!(policy::decide(state::SYNCHRONIZED, now, now + 3 * NANOSECONDS_PER_SECOND / 2), status::ACCEPTED);
+    /// assert_eq!(policy::decide(State::SYNCHRONIZED, now, now + 3 * NANOSECONDS_PER_SECOND / 2), Status::ACCEPTED);
     /// assert_eq!(
-    ///     policy::decide(state::SYNCHRONIZED, now, now - 3 * NANOSECONDS_PER_SECOND / 2),
-    ///     status::REFUSED_TOO_FAR_BACKWARD,
+    ///     policy::decide(State::SYNCHRONIZED, now, now - 3 * NANOSECONDS_PER_SECOND / 2),
+    ///     Status::REFUSED_TOO_FAR_BACKWARD,
     /// );
     ///
     /// // The bootstrap case: a machine that does not know the time has no belief for a step limit to
     /// // protect, so a plausible proposal is accepted outright. The sanity window still applies.
-    /// assert_eq!(policy::decide(state::UNKNOWN, 0, now), status::ACCEPTED);
-    /// assert_eq!(policy::decide(state::UNKNOWN, 0, 0), status::REFUSED_IMPLAUSIBLE);
+    /// assert_eq!(policy::decide(State::UNKNOWN, 0, now), Status::ACCEPTED);
+    /// assert_eq!(policy::decide(State::UNKNOWN, 0, 0), Status::REFUSED_IMPLAUSIBLE);
     /// assert!(!policy::is_plausible(0)); // 1970 plus uptime is not a time this code can be running at
     /// ```
     pub const fn decide(
-        current_state: u64,
+        current_state: State,
         current_unix_nanoseconds: u64,
         proposed_unix_nanoseconds: u64,
-    ) -> u64 {
+    ) -> Status {
         if !is_plausible(proposed_unix_nanoseconds) {
-            return status::REFUSED_IMPLAUSIBLE;
+            return Status::REFUSED_IMPLAUSIBLE;
         }
-        if !state::is_known(current_state) {
-            return status::ACCEPTED;
+        if !current_state.is_known() {
+            return Status::ACCEPTED;
         }
         // At most one of the two is non-zero, so each limit sees only its own direction.
         let forward = proposed_unix_nanoseconds.saturating_sub(current_unix_nanoseconds);
         let backward = current_unix_nanoseconds.saturating_sub(proposed_unix_nanoseconds);
         if forward > MAXIMUM_STEP_FORWARD_NANOSECONDS {
-            return status::REFUSED_TOO_FAR_FORWARD;
+            return Status::REFUSED_TOO_FAR_FORWARD;
         }
         if backward > MAXIMUM_STEP_BACKWARD_NANOSECONDS {
-            return status::REFUSED_TOO_FAR_BACKWARD;
+            return Status::REFUSED_TOO_FAR_BACKWARD;
         }
-        status::ACCEPTED
+        Status::ACCEPTED
     }
 }
 
@@ -713,29 +794,49 @@ pub mod policy {
 /// the service reads it the same way it reads the other two.
 #[doc(alias = "RTC")]
 pub mod real_time_clock {
-    /// No RTC in the device tree. The clock service still runs and still serves proposals; it just
-    /// starts out not knowing what time it is, which is a state the contract has.
-    pub const NONE: u64 = 0;
-    /// `arm,pl031`, QEMU `virt` on aarch64 at `0x9010000`. One 32-bit register at offset 0, `DR`,
-    /// reading **seconds** since the Unix epoch.
-    pub const PL031: u64 = 1;
-    /// `google,goldfish-rtc`, QEMU `virt` on riscv64 at `0x101000`. Two 32-bit registers,
-    /// `TIME_LOW` at 0 and `TIME_HIGH` at 4, together **nanoseconds** since the Unix epoch. Read
-    /// `TIME_LOW` first: it latches `TIME_HIGH`, and reading them the other way round gives a value
-    /// that is correct except across the low word's wrap, which is a bug that shows up once every
-    /// four seconds and looks like a 4-second jump.
-    pub const GOLDFISH: u64 = 2;
-    /// **The `x86_64` CMOS RTC**, a clock behind two fixed I/O ports, [`INDEX_PORT`] and
-    /// [`DATA_PORT`], with no page. `PL031` and `GOLDFISH` name a register layout the clock
-    /// service reads through a mapping it holds; this one names the two ports the service reads
-    /// through one grant that covers both, which must allow writes because x86's I/O permission
-    /// bitmap cannot permit `in` without `out`.
-    ///
-    /// Name and value provisional.
-    pub const CMOS: u64 = 3;
+    /// The binding the clock service is told to drive. A value this crate does not name survives,
+    /// and a service that meets one drives no RTC.
+    #[repr(transparent)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct Binding(u64);
+
+    impl Binding {
+        /// No RTC in the device tree. The clock service still runs and still serves proposals; it just
+        /// starts out not knowing what time it is, which is a state the contract has.
+        pub const NONE: Self = Self(0);
+        /// `arm,pl031`, QEMU `virt` on aarch64 at `0x9010000`. One 32-bit register at offset 0, `DR`,
+        /// reading **seconds** since the Unix epoch.
+        pub const PL031: Self = Self(1);
+        /// `google,goldfish-rtc`, QEMU `virt` on riscv64 at `0x101000`. Two 32-bit registers,
+        /// `TIME_LOW` at 0 and `TIME_HIGH` at 4, together **nanoseconds** since the Unix epoch. Read
+        /// `TIME_LOW` first: it latches `TIME_HIGH`, and reading them the other way round gives a value
+        /// that is correct except across the low word's wrap, which is a bug that shows up once every
+        /// four seconds and looks like a 4-second jump.
+        pub const GOLDFISH: Self = Self(2);
+        /// **The `x86_64` CMOS RTC**, a clock behind two fixed I/O ports, [`INDEX_PORT`] and
+        /// [`DATA_PORT`], with no page. `PL031` and `GOLDFISH` name a register layout the clock
+        /// service reads through a mapping it holds; this one names the two ports the service reads
+        /// through one grant that covers both, which must allow writes because x86's I/O permission
+        /// bitmap cannot permit `in` without `out`.
+        ///
+        /// Name and value provisional.
+        pub const CMOS: Self = Self(3);
+    }
+
+    impl From<u64> for Binding {
+        fn from(word: u64) -> Self {
+            Self(word)
+        }
+    }
+
+    impl From<Binding> for u64 {
+        fn from(binding: Binding) -> u64 {
+            binding.0
+        }
+    }
 
     /// The CMOS index port: write a register number here before reaching it at [`DATA_PORT`].
-    /// The lower of the two ports a [`CMOS`] binding's grant covers.
+    /// The lower of the two ports a [`CMOS`](Binding::CMOS) binding's grant covers.
     pub const INDEX_PORT: u16 = 0x70;
 
     /// The CMOS data port: reads and writes the register [`INDEX_PORT`] last named.
@@ -756,7 +857,7 @@ mod tests {
     fn with_page<R>(buffer: &[AtomicU64; WORDS], f: impl FnOnce(&ClockPage) -> R) -> R {
         // SAFETY: `buffer` is live, sized and aligned for the page by its type, and borrowed for
         // the whole call, so it outlives every use of the page inside `f`.
-        f(&unsafe { ClockPage::new(buffer.as_ptr() as u64) })
+        f(&unsafe { ClockPage::new(buffer) })
     }
 
     /// A time inside the sanity window, used as "now" by the policy tests.
@@ -780,37 +881,37 @@ mod tests {
     fn an_unknown_clock_accepts_any_plausible_proposal() {
         // The bootstrap: nothing to step from, so only the window applies.
         assert_eq!(
-            policy::decide(state::UNKNOWN, 0, NOW),
-            status::ACCEPTED,
+            policy::decide(State::UNKNOWN, 0, NOW),
+            Status::ACCEPTED,
             "a machine that does not know the time has no belief a step limit could protect"
         );
         assert_eq!(
-            policy::decide(state::UNKNOWN, 0, 0),
-            status::REFUSED_IMPLAUSIBLE,
+            policy::decide(State::UNKNOWN, 0, 0),
+            Status::REFUSED_IMPLAUSIBLE,
             "but the window still applies, so 1970 is still refused"
         );
     }
 
     #[test]
     fn a_known_clock_is_stepped_only_within_the_bounds() {
-        let known = state::REAL_TIME_CLOCK;
+        let known = State::REAL_TIME_CLOCK;
         for (delta, want) in [
-            (0i64, status::ACCEPTED),
+            (0i64, Status::ACCEPTED),
             (
                 policy::MAXIMUM_STEP_FORWARD_NANOSECONDS as i64,
-                status::ACCEPTED, // exactly the limit is inside it
+                Status::ACCEPTED, // exactly the limit is inside it
             ),
             (
                 policy::MAXIMUM_STEP_FORWARD_NANOSECONDS as i64 + 1,
-                status::REFUSED_TOO_FAR_FORWARD,
+                Status::REFUSED_TOO_FAR_FORWARD,
             ),
             (
                 -(policy::MAXIMUM_STEP_BACKWARD_NANOSECONDS as i64),
-                status::ACCEPTED,
+                Status::ACCEPTED,
             ),
             (
                 -(policy::MAXIMUM_STEP_BACKWARD_NANOSECONDS as i64) - 1,
-                status::REFUSED_TOO_FAR_BACKWARD,
+                Status::REFUSED_TOO_FAR_BACKWARD,
             ),
         ] {
             let proposed = (NOW as i64 + delta) as u64;
@@ -824,15 +925,15 @@ mod tests {
 
     #[test]
     fn backwards_is_held_far_tighter_than_forwards() {
-        let known = state::SYNCHRONIZED;
+        let known = State::SYNCHRONIZED;
         let ten_minutes = 600 * NANOSECONDS_PER_SECOND;
         assert_eq!(
             policy::decide(known, NOW, NOW + ten_minutes),
-            status::ACCEPTED
+            Status::ACCEPTED
         );
         assert_eq!(
             policy::decide(known, NOW, NOW - ten_minutes),
-            status::REFUSED_TOO_FAR_BACKWARD,
+            Status::REFUSED_TOO_FAR_BACKWARD,
             "the same magnitude backwards makes instants happen twice, and is refused"
         );
     }
@@ -862,12 +963,12 @@ mod tests {
             assert_eq!(
                 page.read(),
                 Reading {
-                    state: state::UNKNOWN,
+                    state: State::UNKNOWN,
                     offset_nanoseconds: 0,
                     generation: 0,
                 }
             );
-            assert!(!state::is_known(page.read().state));
+            assert!(!page.read().state.is_known());
         });
     }
 
@@ -879,8 +980,8 @@ mod tests {
         let frame = [const { AtomicU64::new(0) }; WORDS];
         with_page(&frame, |page| {
             page.initialize();
-            page.publish(state::REAL_TIME_CLOCK, 7);
-            let second = page.publish(state::SYNCHRONIZED, 9);
+            page.publish(State::REAL_TIME_CLOCK, 7);
+            let second = page.publish(State::SYNCHRONIZED, 9);
             let before = page.read();
             assert_eq!(before.generation, second);
             let words: [u64; WORDS] = core::array::from_fn(|i| frame[i].load(Ordering::Relaxed));
@@ -894,7 +995,7 @@ mod tests {
             );
             assert_eq!(page.read(), before, "a restart leaves the page as it was");
             assert_eq!(
-                page.publish(state::REAL_TIME_CLOCK, 11),
+                page.publish(State::REAL_TIME_CLOCK, 11),
                 second + 1,
                 "and the count carries on from where it was"
             );
@@ -910,11 +1011,11 @@ mod tests {
         let frame = [const { AtomicU64::new(0) }; WORDS];
         with_page(&frame, |page| {
             page.initialize();
-            let first = page.publish(state::REAL_TIME_CLOCK, 7);
+            let first = page.publish(State::REAL_TIME_CLOCK, 7);
             let before = page.read();
             // The stopped writer: it took the claim and filled the spare copy, and never flipped.
             assert!(page.take_claim());
-            page.fill(state::SYNCHRONIZED, 9);
+            page.fill(State::SYNCHRONIZED, 9);
 
             page.initialize();
             assert_eq!(frame[CLAIM_WORD_INDEX].load(Ordering::Relaxed), CLAIM_FREE);
@@ -924,11 +1025,11 @@ mod tests {
                 before,
                 "the restart showed a reader the half-filled copy"
             );
-            assert_eq!(page.publish(state::SYNCHRONIZED, 11), first + 1);
+            assert_eq!(page.publish(State::SYNCHRONIZED, 11), first + 1);
             assert_eq!(
                 page.read(),
                 Reading {
-                    state: state::SYNCHRONIZED,
+                    state: State::SYNCHRONIZED,
                     offset_nanoseconds: 11,
                     generation: first + 1,
                 }
@@ -943,21 +1044,21 @@ mod tests {
             page.initialize();
             assert_eq!(
                 page.read().state,
-                state::UNKNOWN,
+                State::UNKNOWN,
                 "init is honest, not 1970"
             );
 
-            assert_eq!(page.publish(state::REAL_TIME_CLOCK, 7), 1);
+            assert_eq!(page.publish(State::REAL_TIME_CLOCK, 7), 1);
             assert_eq!(
                 page.read(),
                 Reading {
-                    state: state::REAL_TIME_CLOCK,
+                    state: State::REAL_TIME_CLOCK,
                     offset_nanoseconds: 7,
                     generation: 1,
                 }
             );
 
-            assert_eq!(page.publish(state::SYNCHRONIZED, 9), 2);
+            assert_eq!(page.publish(State::SYNCHRONIZED, 9), 2);
             assert_eq!(
                 page.read().generation,
                 2,
@@ -974,12 +1075,12 @@ mod tests {
         let frame = [const { AtomicU64::new(0) }; WORDS];
         with_page(&frame, |page| {
             page.initialize();
-            page.publish(state::REAL_TIME_CLOCK, 7);
+            page.publish(State::REAL_TIME_CLOCK, 7);
             let before = page.read();
 
             // A writer takes the claim and fills the other copy, then stops for good.
             page.claim();
-            assert_eq!(page.fill(state::SYNCHRONIZED, 11), 2);
+            assert_eq!(page.fill(State::SYNCHRONIZED, 11), 2);
             assert_eq!(
                 page.read_once(),
                 Some(before),
@@ -996,7 +1097,7 @@ mod tests {
             assert_eq!(
                 page.read(),
                 Reading {
-                    state: state::SYNCHRONIZED,
+                    state: State::SYNCHRONIZED,
                     offset_nanoseconds: 11,
                     generation: 2,
                 }
@@ -1014,7 +1115,7 @@ mod tests {
             Box::leak(Box::new([const { AtomicU64::new(0) }; WORDS]));
         // SAFETY: the frame is leaked, so it is live, sized and aligned for the page for the rest of
         // the process, which outlives every copy of the page.
-        unsafe { ClockPage::new(frame.as_ptr() as u64) }
+        unsafe { ClockPage::new(frame) }
     }
 
     /// Run `f` on its own thread and end the whole test process if it has not returned within
@@ -1046,12 +1147,12 @@ mod tests {
         let page = leaked_page();
         let (first, second) = finishes_promptly("two publishes and a read", move || {
             page.initialize();
-            page.publish(state::REAL_TIME_CLOCK, 7);
-            page.publish(state::SYNCHRONIZED, 11);
+            page.publish(State::REAL_TIME_CLOCK, 7);
+            page.publish(State::SYNCHRONIZED, 11);
             (page.read_once(), page.read())
         });
         let want = Reading {
-            state: state::SYNCHRONIZED,
+            state: State::SYNCHRONIZED,
             offset_nanoseconds: 11,
             generation: 2,
         };
@@ -1065,10 +1166,10 @@ mod tests {
         let page = leaked_page();
         finishes_promptly("the first publish", move || {
             page.initialize();
-            page.publish(state::REAL_TIME_CLOCK, 7);
+            page.publish(State::REAL_TIME_CLOCK, 7);
         });
         assert!(page.take_claim(), "the first publish gave the claim back");
-        let waiting = std::thread::spawn(move || page.publish(state::SYNCHRONIZED, 11));
+        let waiting = std::thread::spawn(move || page.publish(State::SYNCHRONIZED, 11));
         std::thread::sleep(std::time::Duration::from_millis(100));
         assert_eq!(
             page.read().generation,
@@ -1092,18 +1193,18 @@ mod tests {
         with_page(&frame, |page| {
             page.initialize();
             assert_eq!(words(), [MAGIC_WORD, 0, 0, 0, 0, 0, 0]);
-            page.publish(state::REAL_TIME_CLOCK, 7);
-            assert_eq!(words(), [MAGIC_WORD, 1, 0, 0, 0, state::REAL_TIME_CLOCK, 7]);
-            page.publish(state::SYNCHRONIZED, 9);
+            page.publish(State::REAL_TIME_CLOCK, 7);
+            assert_eq!(words(), [MAGIC_WORD, 1, 0, 0, 0, 1, 7]);
+            page.publish(State::SYNCHRONIZED, 9);
             assert_eq!(
                 words(),
                 [
                     MAGIC_WORD,
                     2,
                     0,
-                    state::SYNCHRONIZED,
+                    u64::from(State::SYNCHRONIZED),
                     9,
-                    state::REAL_TIME_CLOCK,
+                    u64::from(State::REAL_TIME_CLOCK),
                     7
                 ]
             );
@@ -1125,7 +1226,7 @@ mod tests {
 
     #[test]
     fn a_known_reading_converts_to_a_duration_since_the_epoch() {
-        for known in [state::REAL_TIME_CLOCK, state::SET, state::SYNCHRONIZED] {
+        for known in [State::REAL_TIME_CLOCK, State::SET, State::SYNCHRONIZED] {
             let reading = Reading {
                 state: known,
                 offset_nanoseconds: NOW,
@@ -1147,18 +1248,80 @@ mod tests {
         }
     }
 
-    /// The request word is a wire format shared with the clock service at runtime; `req` and `operation`
-    /// must be inverses AND put the opcode in bits 63:56 exactly, because the service on the other
-    /// side of the endpoint decodes with its own copy of the constant. A mutation run
-    /// once showed the shift direction and the whole function bodies were pinned by nothing.
+    /// The request word is a wire format shared with the clock service at runtime; `request` and
+    /// `operation` must be inverses AND put the opcode in bits 63:56 exactly, because the service
+    /// on the other side of the endpoint decodes with its own copy of the constant. The numbers
+    /// are written out, so a renumbered operation fails here.
     #[test]
     fn the_request_word_is_the_wire_format_it_claims() {
-        assert_eq!(propose::request(propose::PROPOSE), 1u64 << 56);
+        assert_eq!(request(Operation::PROPOSE), 1u64 << 56);
+        assert_eq!(request(Operation::STATE), 2u64 << 56);
+        assert_eq!(operation(request(Operation::STATE)), Operation::STATE);
+        assert_eq!(operation(0), Operation::from(0));
+        assert_eq!(operation(u64::MAX), Operation::from(0xff));
+        assert_eq!(u64::from(Operation::from(0xff)), 0xff);
+        assert_eq!(u8::from(Operation::PROPOSE), 1);
+        assert_eq!(u8::from(Operation::STATE), 2);
+    }
+
+    /// A request word that sets a reserved bit is refused, and the error carries the bits; an
+    /// unknown opcode is not this reader's refusal, so it survives for the service to answer.
+    #[test]
+    fn a_reserved_bit_is_refused_and_an_unknown_opcode_survives() {
         assert_eq!(
-            propose::operation(propose::request(propose::STATE)),
-            propose::STATE
+            Operation::decode(request(Operation::PROPOSE)),
+            Ok(Operation::PROPOSE)
         );
-        assert_eq!(propose::operation(0), 0);
+        assert_eq!(Operation::decode(0xab << 56), Ok(Operation::from(0xab)));
+        for bit in 0..OPERATION_SHIFT {
+            let word = request(Operation::STATE) | 1 << bit;
+            assert_eq!(
+                Operation::decode(word),
+                Err(ReservedBitsSet {
+                    reserved_bits: 1 << bit
+                })
+            );
+        }
+        let refused = Operation::decode(0x30).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "the request word sets reserved bits 0x30"
+        );
+    }
+
+    /// The numbers each typed word carries on the wire and on the page, written out: a reader
+    /// built against another value misreads it.
+    #[test]
+    fn every_named_word_has_its_frozen_number() {
+        let states = [
+            State::UNKNOWN,
+            State::REAL_TIME_CLOCK,
+            State::SET,
+            State::SYNCHRONIZED,
+        ];
+        assert_eq!(states.map(u64::from), [0, 1, 2, 3]);
+        assert_eq!(State::from(9), State::from(9));
+        assert!(State::from(9).is_known());
+        assert_eq!(State::default(), State::UNKNOWN);
+        let statuses = [
+            Status::ACCEPTED,
+            Status::REFUSED_IMPLAUSIBLE,
+            Status::REFUSED_TOO_FAR_FORWARD,
+            Status::REFUSED_TOO_FAR_BACKWARD,
+            Status::BAD_REQUEST,
+        ];
+        assert_eq!(statuses.map(u64::from), [0, 1, 2, 3, 4]);
+        assert_eq!(u64::from(Status::from(7)), 7);
+        use real_time_clock::Binding;
+        let bindings = [
+            Binding::NONE,
+            Binding::PL031,
+            Binding::GOLDFISH,
+            Binding::CMOS,
+        ];
+        assert_eq!(bindings.map(u64::from), [0, 1, 2, 3]);
+        assert_eq!(u64::from(Binding::from(5)), 5);
+        assert_eq!(Binding::default(), Binding::NONE);
     }
 
     /// The frozen identity, written out as literals. A reader built against another value reads
@@ -1235,7 +1398,7 @@ mod interleavings {
         // that stays mapped for the value's life. A leaked array of exactly `WORDS` atomics is all
         // three: it is aligned by the type, it is never freed, and `word()` indexes it with the
         // same pointer arithmetic it would use on a frame.
-        unsafe { ClockPage::new(words.as_ptr() as u64) }
+        unsafe { ClockPage::new(words) }
     }
 
     /// Runs `read` on a thread of its own, and hands back its handle.
@@ -1281,7 +1444,7 @@ mod interleavings {
         loom::model(|| {
             let page = page();
             page.initialize();
-            page.publish(state::REAL_TIME_CLOCK, 1_000);
+            page.publish(State::REAL_TIME_CLOCK, 1_000);
 
             let restarted = {
                 let p = page;
@@ -1291,7 +1454,7 @@ mod interleavings {
             let r = page.read();
             assert_eq!(
                 (r.state, r.offset_nanoseconds, r.generation),
-                (state::REAL_TIME_CLOCK, 1_000, 1),
+                (State::REAL_TIME_CLOCK, 1_000, 1),
                 "a reader saw the page reset by a restart"
             );
 
@@ -1314,13 +1477,13 @@ mod interleavings {
         loom::model(|| {
             let page = page();
             page.initialize();
-            page.publish(state::REAL_TIME_CLOCK, 1_000);
+            page.publish(State::REAL_TIME_CLOCK, 1_000);
 
             let restarted = {
                 let p = page;
                 thread::spawn(move || {
                     p.claim();
-                    let generation = p.fill(state::SYNCHRONIZED, 2_000);
+                    let generation = p.fill(State::SYNCHRONIZED, 2_000);
                     p.flip(generation);
                     // Stopped here, holding the claim; the restart gives it back.
                     p.initialize();
@@ -1329,7 +1492,7 @@ mod interleavings {
             };
             let other = {
                 let p = page;
-                thread::spawn(move || p.publish(state::REAL_TIME_CLOCK, 3_000))
+                thread::spawn(move || p.publish(State::REAL_TIME_CLOCK, 3_000))
             };
 
             let stopped = restarted.join().unwrap();
@@ -1361,17 +1524,17 @@ mod interleavings {
         loom::model(|| {
             let page = page();
             page.initialize();
-            page.publish(state::REAL_TIME_CLOCK, 1_000);
+            page.publish(State::REAL_TIME_CLOCK, 1_000);
 
             let writer = {
                 let p = page;
-                thread::spawn(move || p.publish(state::SYNCHRONIZED, 2_000))
+                thread::spawn(move || p.publish(State::SYNCHRONIZED, 2_000))
             };
 
             let r = spawn_reader(page, |p| p.read()).join().unwrap();
             match (r.state, r.offset_nanoseconds) {
-                (state::REAL_TIME_CLOCK, 1_000) => SAW_THE_OLD.mark(),
-                (state::SYNCHRONIZED, 2_000) => SAW_THE_NEW.mark(),
+                (State::REAL_TIME_CLOCK, 1_000) => SAW_THE_OLD.mark(),
+                (State::SYNCHRONIZED, 2_000) => SAW_THE_NEW.mark(),
                 other => panic!("a torn reading: {other:?} is neither publish"),
             }
 
@@ -1397,13 +1560,13 @@ mod interleavings {
         loom::model(|| {
             let page = page();
             page.initialize();
-            page.publish(state::REAL_TIME_CLOCK, 1_000);
+            page.publish(State::REAL_TIME_CLOCK, 1_000);
 
             let writer = {
                 let p = page;
                 thread::spawn(move || {
-                    p.publish(state::SYNCHRONIZED, 2_000);
-                    p.publish(state::SET, 3_000);
+                    p.publish(State::SYNCHRONIZED, 2_000);
+                    p.publish(State::SET, 3_000);
                 })
             };
 
@@ -1418,8 +1581,8 @@ mod interleavings {
             .join()
             .unwrap();
             match (r.state, r.offset_nanoseconds, r.generation) {
-                (state::REAL_TIME_CLOCK, 1_000, 1) | (state::SYNCHRONIZED, 2_000, 2) => {}
-                (state::SET, 3_000, 3) => SAW_THE_LAST.mark(),
+                (State::REAL_TIME_CLOCK, 1_000, 1) | (State::SYNCHRONIZED, 2_000, 2) => {}
+                (State::SET, 3_000, 3) => SAW_THE_LAST.mark(),
                 other => panic!("a torn reading across two publishes: {other:?}"),
             }
 
@@ -1443,12 +1606,12 @@ mod interleavings {
 
             let writer = {
                 let p = page;
-                thread::spawn(move || p.publish(state::REAL_TIME_CLOCK, 1_000))
+                thread::spawn(move || p.publish(State::REAL_TIME_CLOCK, 1_000))
             };
 
             let r = spawn_reader(page, |p| p.read()).join().unwrap();
             // Generation 0 is the initialized page nobody has published to; 1 is the one publish.
-            let expected = if r.state == state::UNKNOWN { 0 } else { 1 };
+            let expected = if r.state == State::UNKNOWN { 0 } else { 1 };
             assert_eq!(
                 r.generation, expected,
                 "the generation disagrees with the reading it came with: {r:?}"
@@ -1474,11 +1637,11 @@ mod interleavings {
 
             let first = {
                 let p = page;
-                thread::spawn(move || p.publish(state::REAL_TIME_CLOCK, 1_000))
+                thread::spawn(move || p.publish(State::REAL_TIME_CLOCK, 1_000))
             };
             let second = {
                 let p = page;
-                thread::spawn(move || p.publish(state::SYNCHRONIZED, 2_000))
+                thread::spawn(move || p.publish(State::SYNCHRONIZED, 2_000))
             };
 
             let g1 = first.join().unwrap();
@@ -1491,9 +1654,9 @@ mod interleavings {
                 "two publishes did not advance the page twice"
             );
             let last = if g1 == 2 {
-                (state::REAL_TIME_CLOCK, 1_000)
+                (State::REAL_TIME_CLOCK, 1_000)
             } else {
-                (state::SYNCHRONIZED, 2_000)
+                (State::SYNCHRONIZED, 2_000)
             };
             assert_eq!(
                 (r.state, r.offset_nanoseconds),
@@ -1536,7 +1699,7 @@ mod interleavings {
             loom::model(move || {
                 let page = page();
                 page.initialize();
-                page.publish(state::REAL_TIME_CLOCK, 1_000);
+                page.publish(State::REAL_TIME_CLOCK, 1_000);
                 let before = page.read();
 
                 let writer = {
@@ -1546,7 +1709,7 @@ mod interleavings {
                         if stops_after == StopsAfter::Claiming {
                             return;
                         }
-                        let generation = p.fill(state::SYNCHRONIZED, 2_000);
+                        let generation = p.fill(State::SYNCHRONIZED, 2_000);
                         if stops_after == StopsAfter::Filling {
                             return;
                         }
@@ -1558,8 +1721,8 @@ mod interleavings {
                 if stops_after == StopsAfter::Flipping {
                     let r = spawn_reader(page, |p| p.read()).join().unwrap();
                     match (r.state, r.offset_nanoseconds, r.generation) {
-                        (state::REAL_TIME_CLOCK, 1_000, 1) => {}
-                        (state::SYNCHRONIZED, 2_000, 2) => SAW_THE_NEW.mark(),
+                        (State::REAL_TIME_CLOCK, 1_000, 1) => {}
+                        (State::SYNCHRONIZED, 2_000, 2) => SAW_THE_NEW.mark(),
                         other => panic!("a torn reading beside a stopped writer: {other:?}"),
                     }
                 } else {
@@ -1599,14 +1762,14 @@ mod interleavings {
                 let p = page;
                 thread::spawn(move || {
                     p.initialize();
-                    p.publish(state::REAL_TIME_CLOCK, 1_000);
+                    p.publish(State::REAL_TIME_CLOCK, 1_000);
                 })
             };
 
             let r = spawn_reader(page, |p| p.read()).join().unwrap();
             match (r.state, r.offset_nanoseconds) {
-                (state::UNKNOWN, 0) => SAW_UNRECOGNIZED.mark(),
-                (state::REAL_TIME_CLOCK, 1_000) => SAW_INITIALIZED.mark(),
+                (State::UNKNOWN, 0) => SAW_UNRECOGNIZED.mark(),
+                (State::REAL_TIME_CLOCK, 1_000) => SAW_INITIALIZED.mark(),
                 other => panic!("a reader saw a recognized page with garbage in it: {other:?}"),
             }
 

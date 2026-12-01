@@ -33,7 +33,7 @@ epoch in a `u64`, which runs out in 2554.
   The magic's two digits are the breaking part, so a reader built for one version reads another's
   page as no clock at all. A break raises both, never the id. `MAGIC` is eight bytes that read
   `CLOCKv01` in memory on every target; `MAGIC_WORD` is the same bytes as the page's first word.
-- States (`state`): `UNKNOWN`, `REAL_TIME_CLOCK`, `SET`, `SYNCHRONIZED`. `UNKNOWN` is a real answer. A machine with no
+- States (`State`, a word over a `u64`): `UNKNOWN`, `REAL_TIME_CLOCK`, `SET`, `SYNCHRONIZED`. `UNKNOWN` is a real answer. A machine with no
   usable clock must say so; reporting 1970 plus uptime is the failure this contract exists to
   prevent.
 - `ClockPage` is the page as seen through one mapping. There are many readers, several writers and
@@ -41,14 +41,17 @@ epoch in a `u64`, which runs out in 2554.
   word with a compare-exchange, so writers exclude each other, fills the copy the count does not
   name, advances the count and gives the claim back. `read` returns one consistent `Reading` (state,
   offset, generation, where generation is the publish count), and retries only when a publish
-  finished during its own read, which a stopped writer never does. `new` is `unsafe`: the address
-  must be a mapped, 8-byte-aligned frame that stays mapped.
+  finished during its own read, which a stopped writer never does. `new` is `unsafe` and takes a
+  pointer to a mapped, 8-byte-aligned frame that stays mapped. The page has no reader over its
+  bytes, since writers publish while readers read.
 - The conversion: `wall_nanoseconds(offset, monotonic)` saturates rather than wraps, and `offset_for` is its
   inverse. `Reading::since_unix_epoch` gives a reading's time as a `core::time::Duration`, or `None`
   when the clock is unknown, and `Reading::default()` is the unknown reading a zeroed page gives.
-- Proposals (`propose`, `status`): a request is `request(PROPOSE)` with the proposed time as the second
-  word, or `request(STATE)` to ask what the clock knows. The opcode sits in bits 63:56. The reply's first
-  word is a `status` (`ACCEPTED`, `REFUSED_IMPLAUSIBLE`, `REFUSED_TOO_FAR_FORWARD`,
+- Proposals (`Operation`, `Status`): a request is `request(Operation::PROPOSE)` with the proposed
+  time as the second word, or `request(Operation::STATE)` to ask what the clock knows. The opcode
+  sits in bits 63:56 (`OPERATION_SHIFT`), the bits below are reserved and sent as zero, and
+  `Operation::decode` refuses a word that sets one. The reply's first word is a `Status`
+  (`ACCEPTED`, `REFUSED_IMPLAUSIBLE`, `REFUSED_TOO_FAR_FORWARD`,
   `REFUSED_TOO_FAR_BACKWARD`, `BAD_REQUEST`) and its second the wall-clock nanoseconds in force.
 - The policy (`policy::decide`) refuses as implausible a proposal outside the window from 2026-01-01 (`NOT_BEFORE_NANOSECONDS`) to
   2100-01-01 (`NOT_AFTER_NANOSECONDS`), and the window also judges what a hardware
@@ -57,7 +60,7 @@ epoch in a `u64`, which runs out in 2554.
   Moving backward makes instants happen twice, which breaks log ordering and expiry. A clock that
   is `UNKNOWN` accepts any plausible proposal. The window is a floor on plausibility, not a claim of
   accuracy.
-- `real_time_clock` names the kinds of hardware clock a service may read: `NONE`, `PL031`, `GOLDFISH`
+- `real_time_clock::Binding` names the kinds of hardware clock a service may read: `NONE`, `PL031`, `GOLDFISH`
   and `CMOS`. `PL031` and `GOLDFISH` name a register layout the service reads through a mapped
   page; `CMOS` names the two I/O ports, `INDEX_PORT` and `DATA_PORT`, it reads through a
   port capability.
@@ -65,19 +68,19 @@ epoch in a `u64`, which runs out in 2554.
 ## EXAMPLES
 
 ```rust
-use clock_contract::{NANOSECONDS_PER_SECOND, offset_for, policy, state, status, wall_nanoseconds};
+use clock_contract::{NANOSECONDS_PER_SECOND, State, Status, offset_for, policy, wall_nanoseconds};
 
 // The machine has been up for 5 seconds and the service learns the wall time.
 let monotonic = 5 * NANOSECONDS_PER_SECOND;
 let now = 1_800_000_000 * NANOSECONDS_PER_SECOND;
-assert_eq!(policy::decide(state::UNKNOWN, 0, now), status::ACCEPTED);
+assert_eq!(policy::decide(State::UNKNOWN, 0, now), Status::ACCEPTED);
 let offset = offset_for(now, monotonic);
 assert_eq!(wall_nanoseconds(offset, monotonic), now);
 
 // A proposal a day ahead of a synchronized clock is refused.
 assert_eq!(
-    policy::decide(state::SYNCHRONIZED, now, now + 86_400 * NANOSECONDS_PER_SECOND),
-    status::REFUSED_TOO_FAR_FORWARD,
+    policy::decide(State::SYNCHRONIZED, now, now + 86_400 * NANOSECONDS_PER_SECOND),
+    Status::REFUSED_TOO_FAR_FORWARD,
 );
 ```
 

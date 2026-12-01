@@ -11,15 +11,15 @@ use super::*;
 /// a compromised proposer can aim at.
 #[kani::proof]
 fn a_proposal_is_accepted_only_inside_the_policy_bounds() {
-    let current_state: u64 = kani::any();
+    let current_state = State::from(kani::any::<u64>());
     let current: u64 = kani::any();
     let proposed: u64 = kani::any();
 
     let verdict = policy::decide(current_state, current, proposed);
 
-    if verdict == status::ACCEPTED {
+    if verdict == Status::ACCEPTED {
         assert!(policy::is_plausible(proposed));
-        if state::is_known(current_state) {
+        if current_state.is_known() {
             if proposed > current {
                 assert!(proposed - current <= policy::MAXIMUM_STEP_FORWARD_NANOSECONDS);
             } else {
@@ -28,27 +28,31 @@ fn a_proposal_is_accepted_only_inside_the_policy_bounds() {
         }
     } else {
         assert!(
-            verdict == status::REFUSED_IMPLAUSIBLE
-                || verdict == status::REFUSED_TOO_FAR_FORWARD
-                || verdict == status::REFUSED_TOO_FAR_BACKWARD
+            verdict == Status::REFUSED_IMPLAUSIBLE
+                || verdict == Status::REFUSED_TOO_FAR_FORWARD
+                || verdict == Status::REFUSED_TOO_FAR_BACKWARD
         );
     }
 
     // The converse for a clock that does not know the time: a plausible proposal is accepted.
-    if !state::is_known(current_state) && policy::is_plausible(proposed) {
-        assert!(verdict == status::ACCEPTED);
+    if !current_state.is_known() && policy::is_plausible(proposed) {
+        assert!(verdict == Status::ACCEPTED);
     }
 }
 
 /// Falsification: replayable `falsifications/verification.the_request_word_and_the_offset_round_trip.patch`
 /// The wire format and the arithmetic the page's readers and writers agree on: the opcode that
-/// `propose::request` puts in the top byte comes back out of `propose::operation`, and the offset
-/// `offset_for` computes reads back as the wall time through `wall_nanoseconds`.
+/// `request` puts in the top byte comes back out of `operation` and `Operation::decode`, a word
+/// with any reserved bit set is refused, and the offset `offset_for` computes reads back as the
+/// wall time through `wall_nanoseconds`.
 #[kani::proof]
 fn the_request_word_and_the_offset_round_trip() {
-    let opcode: u64 = kani::any();
-    kani::assume(opcode < 256);
-    assert!(propose::operation(propose::request(opcode)) == opcode);
+    let opcode = Operation::from(kani::any::<u8>());
+    assert!(operation(request(opcode)) == opcode);
+    assert!(Operation::decode(request(opcode)) == Ok(opcode));
+    let word: u64 = kani::any();
+    let reserved_bits = word & ((1 << OPERATION_SHIFT) - 1);
+    assert!(Operation::decode(word).is_ok() == (reserved_bits == 0));
 
     let wall: u64 = kani::any();
     let monotonic: u64 = kani::any();
