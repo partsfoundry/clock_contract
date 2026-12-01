@@ -22,7 +22,9 @@ epoch in a `u64`, which runs out in 2554.
 
 - The page: seven 64-bit words (`WORDS`), the rest of the frame reserved and zero. Word 0 is
   `MAGIC` (ASCII `CLOCKv01`), word 1 the publish count, word 2 the writers' claim, words 3 and 4 the
-  state and the offset in nanoseconds of copy 0, and words 5 and 6 the same for copy 1. The publish
+  state and the offset in nanoseconds of copy 0, and words 5 and 6 the same for copy 1. The
+  constants `MAGIC_WORD_INDEX`, `PUBLISH_WORD_INDEX`, `CLAIM_WORD_INDEX`, `STATE_WORD_INDEX` and
+  `OFFSET_WORD_INDEX` give these indices. The publish
   count's low bit names the copy readers use. A frame without the magic reads as the unknown state.
 - The identity does not change: the magic `CLOCKv01`, `VERSION` 1, `INTERFACE_ID` 8 and the
   seven-word layout above. A layout break ships as a new magic and version together, never a new id. `VERSION` (1) is the digits of the magic: a
@@ -38,7 +40,8 @@ epoch in a `u64`, which runs out in 2554.
   finished during its own read, which a stopped writer never does. `new` is `unsafe`: the address
   must be a mapped, 8-byte-aligned frame that stays mapped.
 - The conversion: `wall_nanoseconds(offset, monotonic)` saturates rather than wraps, and `offset_for` is its
-  inverse.
+  inverse. `Reading::since_unix_epoch` gives a reading's time as a `core::time::Duration`, or `None`
+  when the clock is unknown, and `Reading::default()` is the unknown reading a zeroed page gives.
 - Proposals (`propose`, `status`): a request is `request(PROPOSE)` with the proposed time as the second
   word, or `request(STATE)` to ask what the clock knows. The opcode sits in bits 63:56. The reply's first
   word is a `status` (`ACCEPTED`, `REFUSED_IMPLAUSIBLE`, `REFUSED_TOO_FAR_FORWARD`,

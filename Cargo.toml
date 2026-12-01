@@ -6,9 +6,19 @@ rust-version = "1.88"
 description = "The wall-clock contract: a shared clock page whose readers never wait on a writer, the propose protocol, and the policy a proposal must meet"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/partsfoundry/clock_contract"
+documentation = "https://docs.rs/clock_contract"
 readme = "README.md"
 keywords = ["no-std", "clock", "lock-free"]
 categories = ["no-std", "embedded", "date-and-time"]
+include = [
+    "/src/**",
+    "/falsifications/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
 publish = false     # `false` until the release that publishes; that release deletes the line
 
 # The wall-clock contract: the layout of the shared clock page that IS the read authority, the
