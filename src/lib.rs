@@ -1,22 +1,13 @@
-//! The wall-clock contract (reading the clock is a page, setting it is a page you may write,
-//! proposing is an endpoint): the clock page's layout, the propose protocol and the policy the
-//! service applies, defined once for the clock service, its readers, a standard library's time
-//! support and the tests.
-//!
-//! Reading is a read-only mapping of [`ClockPage`] plus the monotonic counter, setting is a
-//! read/write mapping of the same page through [`ClockWriter`], and proposing is an endpoint
-//! [`policy::decide`] answers.
+//! The wall-clock contract: the clock page's layout, the propose protocol and the policy the
+//! service applies. Reading is a read-only mapping of [`ClockPage`] plus the monotonic counter,
+//! setting is a read/write mapping of the same page through [`ClockWriter`], and proposing is an
+//! endpoint [`policy::decide`] answers with a word [`request`] builds.
 //! Wall-clock time is [`wall_nanoseconds`]: the counter plus an offset, and only the offset is ever
 //! written, so a clock step cannot perturb `Instant`. Every time is nanoseconds since the Unix
 //! epoch in a `u64`, which runs out in 2554.
 //!
-//! # Identity
-//!
-//! The page's identity is frozen: [`MAGIC`] is the ASCII `CLOCKv01`, [`VERSION`] is 1.0 and
-//! [`INTERFACE_ID`] is 8. So is its layout: [`WORDS`] is seven 64-bit words, the magic, the
-//! publish count, the writers' claim, then the state and the offset of copy 0 and of copy 1, in
-//! that order. The id stays 8 for good. A layout break ships as a new magic and a new version
-//! together, never a new id, and a retired value is never reused.
+//! The identity is frozen: [`MAGIC`] is `CLOCKv01`, [`VERSION`] is 1.0 and [`INTERFACE_ID`] is
+//! 8, and the layout is the seven words [`WORDS`] counts, in the order its documentation gives.
 //!
 //! # Examples
 //!
@@ -46,22 +37,6 @@
 //! assert_eq!(reading.state, State::SET);
 //! assert_eq!(reading.generation, generation);
 //! assert_eq!(reading.wall_nanoseconds(monotonic), Some(now));
-//!
-//! // A writer that must not wait gives up while another writer holds the claim.
-//! assert_eq!(writer.try_publish(State::SET, offset_for(now, monotonic)), Some(generation + 1));
-//! ```
-//!
-//! A proposer, which holds the endpoint and no mapping, builds a request word:
-//!
-//! ```
-//! use clock_contract::{NANOSECONDS_PER_SECOND, Operation, operation, request};
-//!
-//! let word = request(Operation::PROPOSE);
-//! let proposed_unix_nanoseconds = 1_800_000_000 * NANOSECONDS_PER_SECOND;
-//! // The endpoint call carries `word` and `proposed_unix_nanoseconds`; the service reads the word back.
-//! assert_eq!(Operation::decode(word), Ok(Operation::PROPOSE));
-//! assert_eq!(operation(word), Operation::PROPOSE);
-//! # let _ = proposed_unix_nanoseconds;
 //! ```
 
 #![cfg_attr(not(test), no_std)]
@@ -575,6 +550,22 @@ impl ClockWriter {
     /// [`publish`](Self::publish), or `None` without waiting when another writer holds the claim.
     /// A writer that must not wait on a stopped one (see the BUGS of [`ClockPage`]) calls this and
     /// decides for itself what to do instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::sync::atomic::AtomicU64;
+    /// use clock_contract::{ClockWriter, State, WORDS};
+    ///
+    /// let frame = [const { AtomicU64::new(0) }; WORDS];
+    /// // SAFETY: `frame` is aligned and sized for the page by its type, an atomic may change
+    /// // through a shared reference, and the frame outlives the writer.
+    /// let writer = unsafe { ClockWriter::new(core::ptr::from_ref(&frame).cast_mut()) };
+    /// writer.initialize();
+    /// let generation = writer.publish(State::SET, 7);
+    /// // With no other writer holding the claim, it publishes at once.
+    /// assert_eq!(writer.try_publish(State::SET, 8), Some(generation + 1));
+    /// ```
     #[doc(alias = "try_lock_write")]
     pub fn try_publish(&self, new_state: State, offset_nanoseconds: u64) -> Option<u64> {
         // A strong compare-exchange, not `take_claim`'s weak one: a weak one may fail with the
@@ -727,6 +718,21 @@ impl From<Operation> for u64 {
 }
 
 /// Build a request's first word: the opcode in the top byte, and the reserved bits zero.
+///
+/// # Examples
+///
+/// A proposer, which holds the endpoint and no mapping, builds the word:
+///
+/// ```
+/// use clock_contract::{NANOSECONDS_PER_SECOND, Operation, operation, request};
+///
+/// let word = request(Operation::PROPOSE);
+/// let proposed_unix_nanoseconds = 1_800_000_000 * NANOSECONDS_PER_SECOND;
+/// // The endpoint call carries `word` and `proposed_unix_nanoseconds`; the service reads the word.
+/// assert_eq!(Operation::decode(word), Ok(Operation::PROPOSE));
+/// assert_eq!(operation(word), Operation::PROPOSE);
+/// # let _ = proposed_unix_nanoseconds;
+/// ```
 pub const fn request(operation: Operation) -> u64 {
     (operation.0 as u64) << OPERATION_SHIFT
 }
