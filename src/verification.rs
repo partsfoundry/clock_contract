@@ -59,3 +59,24 @@ fn the_request_word_and_the_offset_round_trip() {
     kani::assume(wall >= monotonic);
     assert!(wall_nanoseconds(offset_for(wall, monotonic), monotonic) == wall);
 }
+
+/// Falsification: replayable `falsifications/verification.a_reading_gives_a_wall_time_only_when_the_clock_is_known.patch`
+/// `Reading::wall_nanoseconds` answers `None` for exactly the unknown state, whatever the offset,
+/// and otherwise the saturating sum the free `wall_nanoseconds` gives, so an unknown clock never
+/// reads as uptime since 1970.
+#[kani::proof]
+fn a_reading_gives_a_wall_time_only_when_the_clock_is_known() {
+    let reading = Reading {
+        state: State::from(kani::any::<u64>()),
+        offset_nanoseconds: kani::any(),
+        generation: kani::any(),
+    };
+    let monotonic: u64 = kani::any();
+    match reading.wall_nanoseconds(monotonic) {
+        None => assert!(reading.state == State::UNKNOWN),
+        Some(wall) => {
+            assert!(reading.state != State::UNKNOWN);
+            assert!(wall == wall_nanoseconds(reading.offset_nanoseconds, monotonic));
+        }
+    }
+}

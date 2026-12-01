@@ -1,21 +1,43 @@
-//! The wall-clock contract (reading the clock is a page, setting it is a page you may write,
-//! proposing is an endpoint): the clock page's layout, the propose protocol and the policy the
-//! service applies, defined once for the clock service, its readers, a standard library's time
-//! support and the tests.
-//!
-//! Reading is a read-only mapping of [`ClockPage`] plus the monotonic counter, setting is a
-//! read/write mapping of the same page, and proposing is an endpoint [`policy::decide`] answers.
+//! The wall-clock contract: the clock page's layout, the propose protocol and the policy the
+//! service applies. Reading is a read-only mapping of [`ClockPage`] plus the monotonic counter,
+//! setting is a read/write mapping of the same page through [`ClockWriter`], and proposing is an
+//! endpoint [`policy::decide`] answers with a word [`request`] builds.
 //! Wall-clock time is [`wall_nanoseconds`]: the counter plus an offset, and only the offset is ever
 //! written, so a clock step cannot perturb `Instant`. Every time is nanoseconds since the Unix
 //! epoch in a `u64`, which runs out in 2554.
 //!
-//! # Identity
+//! The identity is frozen: [`MAGIC`] is `CLOCKv01`, [`VERSION`] is 1.0 and [`INTERFACE_ID`] is
+//! 8, and the layout is the seven words [`WORDS`] counts, in the order its documentation gives.
 //!
-//! The page's identity is frozen: [`MAGIC`] is the ASCII `CLOCKv01`, [`VERSION`] is 1.0 and
-//! [`INTERFACE_ID`] is 8. So is its layout: [`WORDS`] is seven 64-bit words, the magic, the
-//! publish count, the writers' claim, then the state and the offset of copy 0 and of copy 1, in
-//! that order. The id stays 8 for good. A layout break ships as a new magic and a new version
-//! together, never a new id, and a retired value is never reused.
+//! # Examples
+//!
+//! A writer stamps a frame and publishes to it, and a reader reads the same seven words. Here the
+//! frame is an array of seven `AtomicU64`; in a system it is a page both processes map.
+//!
+//! ```
+//! use core::sync::atomic::AtomicU64;
+//! use clock_contract::{ClockPage, ClockWriter, NANOSECONDS_PER_SECOND, State, WORDS, offset_for};
+//!
+//! let frame = [const { AtomicU64::new(0) }; WORDS];
+//! // SAFETY: `frame` is aligned and sized for the page by its type, an atomic may change through
+//! // a shared reference, and the frame outlives the writer and the reader below.
+//! let writer = unsafe { ClockWriter::new(core::ptr::from_ref(&frame).cast_mut()) };
+//! let reader = unsafe { ClockPage::new(&frame) };
+//!
+//! // Before anyone publishes, the reader learns that the clock is unknown, and gets no time.
+//! assert_eq!(reader.read().wall_nanoseconds(5), None);
+//!
+//! // The machine has been up for 5 seconds when the writer learns the wall time.
+//! let monotonic = 5 * NANOSECONDS_PER_SECOND;
+//! let now = 1_800_000_000 * NANOSECONDS_PER_SECOND;
+//! writer.initialize();
+//! let generation = writer.publish(State::SET, offset_for(now, monotonic));
+//!
+//! let reading = reader.read();
+//! assert_eq!(reading.state, State::SET);
+//! assert_eq!(reading.generation, generation);
+//! assert_eq!(reading.wall_nanoseconds(monotonic), Some(now));
+//! ```
 
 #![cfg_attr(not(test), no_std)]
 
@@ -95,7 +117,7 @@ pub const fn wall_nanoseconds(offset_nanoseconds: u64, monotonic_nanoseconds: u6
 /// [`wall_nanoseconds`] then reads as uptime since the epoch, which is the reading this crate
 /// exists to prevent. [`policy::is_plausible`] makes that unreachable for a proposal or a real-time
 /// clock (RTC) reading, since a plausible wall time exceeds any uptime a machine has, but
-/// [`ClockPage::publish`] accepts any offset from a holder of the set authority, so such a caller
+/// [`ClockWriter::publish`] accepts any offset from a holder of the set authority, so such a caller
 /// owns the check.
 pub const fn offset_for(unix_nanoseconds: u64, monotonic_nanoseconds: u64) -> u64 {
     unix_nanoseconds.saturating_sub(monotonic_nanoseconds)
@@ -113,6 +135,9 @@ pub const fn offset_for(unix_nanoseconds: u64, monotonic_nanoseconds: u64) -> u6
 ///
 /// It is the page's state word as written: a value this crate does not name survives a read and
 /// reads as known, since only [`State::UNKNOWN`] says the clock does not know.
+///
+/// The reply to [`Operation::STATE`] carries a state in the word that carries a refusal, so no
+/// state ever takes a value a refusal code takes: -4095 to -1, read as a two's-complement word.
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct State(u64);
@@ -170,8 +195,8 @@ pub const MAGIC_WORD: u64 = u64::from_ne_bytes(MAGIC);
 /// This interface's version, 1.0: the breaking part in bits 31 to 16, the additions part in bits 15
 /// to 0, held at zero, so any change a peer can see raises the breaking part. It covers every
 /// number a second party compiles in: the page's seven-word layout and [`MAGIC`], the [`State`]
-/// values, the [`request`] word and its [`Operation`]s, the [`Status`] values, the [`policy`]
-/// bounds and the [`real_time_clock`] sources. `VERSION` rides in no message and on no page, only
+/// values, the [`request`] word and its [`Operation`]s, the [`Status`] values and the [`policy`]
+/// bounds. `VERSION` rides in no message and on no page, only
 /// in the pair a program declares. A break raises the breaking part and re-mints the magic's
 /// digits in one change, which the changelog records.
 pub const VERSION: u32 = 1 << 16;
@@ -222,7 +247,11 @@ const fn copy_for(generation: u64) -> usize {
 ///
 /// `Reading::default()` is the unknown reading, the one a zeroed page gives: [`State::UNKNOWN`],
 /// an offset of zero and a generation of zero.
+///
+/// A new field may join these, so code outside this crate builds a reading from
+/// `Reading::default()` and sets the fields it needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
 pub struct Reading {
     /// One of [`State`]'s values.
     pub state: State,
@@ -236,6 +265,33 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// The wall-clock nanoseconds this reading gives at `monotonic_nanoseconds`, or `None` when the
+    /// state says the clock is unknown, so an unknown clock never reads as uptime since 1970. The
+    /// sum saturates, as the free [`wall_nanoseconds`] does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use clock_contract::{NANOSECONDS_PER_SECOND, Reading, State};
+    ///
+    /// let mut reading = Reading::default();
+    /// reading.offset_nanoseconds = 1_800_000_000 * NANOSECONDS_PER_SECOND;
+    /// assert_eq!(reading.wall_nanoseconds(5), None); // the offset of an unknown clock is no time
+    /// reading.state = State::SET;
+    /// assert_eq!(reading.wall_nanoseconds(5), Some(1_800_000_000 * NANOSECONDS_PER_SECOND + 5));
+    /// ```
+    #[doc(alias = "wall clock")]
+    pub const fn wall_nanoseconds(&self, monotonic_nanoseconds: u64) -> Option<u64> {
+        if self.state.is_known() {
+            Some(wall_nanoseconds(
+                self.offset_nanoseconds,
+                monotonic_nanoseconds,
+            ))
+        } else {
+            None
+        }
+    }
+
     /// The wall-clock time this reading gives at `monotonic_nanoseconds`, as a [`Duration`] since
     /// the Unix epoch, or `None` when the state says the clock is unknown. The sum saturates, as
     /// [`wall_nanoseconds`] does.
@@ -247,11 +303,9 @@ impl Reading {
     /// ```
     /// use clock_contract::{NANOSECONDS_PER_SECOND, Reading, State};
     ///
-    /// let reading = Reading {
-    ///     state: State::SYNCHRONIZED,
-    ///     offset_nanoseconds: 1_800_000_000 * NANOSECONDS_PER_SECOND,
-    ///     generation: 1,
-    /// };
+    /// let mut reading = Reading::default();
+    /// reading.state = State::SYNCHRONIZED;
+    /// reading.offset_nanoseconds = 1_800_000_000 * NANOSECONDS_PER_SECOND;
     /// let now = reading.since_unix_epoch(5 * NANOSECONDS_PER_SECOND);
     /// assert_eq!(now.map(|time| time.as_secs()), Some(1_800_000_005));
     /// assert_eq!(Reading::default().since_unix_epoch(5), None);
@@ -293,7 +347,7 @@ impl Reading {
 ///
 /// - The orderings are checked against C11 by loom, not against Arm's or RISC-V's model.
 /// - A writer stopped while it holds the claim blocks every later writer until a restarted writer's
-///   [`initialize`](ClockPage::initialize) gives the claim back. Readers keep reading the last
+///   [`ClockWriter::initialize`] gives the claim back. Readers keep reading the last
 ///   publish. Nothing in this crate can tell a writer that stopped for good from one that is only
 ///   paused, so `initialize` trusts its caller to know: a paused writer that resumes after the
 ///   claim was given back writes beside the restarted one, and the two can fill the same copy or
@@ -320,13 +374,9 @@ impl ClockPage {
     ///
     /// # Safety
     ///
-    /// `page` must point at a mapped, 8-byte-aligned frame that is the clock page (or, for a writer about
-    /// to call [`initialize`](Self::initialize), a zeroed frame that is about to become one), and
-    /// it must stay mapped for as long as this value is used. Read-only is enough for
-    /// [`read`](Self::read); [`publish`](Self::publish) and [`initialize`](Self::initialize) need
-    /// it mapped read/write, and calling them on a read-only mapping faults the caller, which is
-    /// the correct outcome: a process without the set authority cannot set the clock, and finds out
-    /// immediately.
+    /// `page` must point at a mapped, 8-byte-aligned frame of [`WORDS`] words, and it must stay
+    /// mapped for as long as this value is used. A read-only mapping is enough: a `ClockPage`
+    /// only loads. A writer names the page with [`ClockWriter::new`] instead.
     pub const unsafe fn new(page: *const [AtomicU64; WORDS]) -> Self {
         ClockPage { base: page.cast() }
     }
@@ -335,58 +385,6 @@ impl ClockPage {
         // SAFETY: `new`'s contract is a mapped frame; `i` is always one of the `*_WORD_INDEX`
         // constants, all of which are below WORDS and therefore inside the frame.
         unsafe { &*self.base.add(i) }
-    }
-
-    /// Stamp a fresh frame as a clock page in the unknown state. The writer does this at start,
-    /// before anyone else has a mapping on a fresh frame, so it needs no claim.
-    ///
-    /// **Calling it again is safe, and changes nothing a reader has seen.** A frame that already
-    /// carries the magic is a page a previous run of the writer stamped, and readers may already
-    /// map it, so it is left as it is: the publish count and both copies carry on, and a reader
-    /// comparing `generation` across a restart never sees it go backward. The one exception is a
-    /// claim left held by a writer that stopped inside a publish, which every later `publish` would
-    /// wait on forever. The caller is the only writer and the one before it has stopped, so this
-    /// gives the claim back. A copy that writer half filled is the spare one, which no reader is
-    /// using and the next publish fills whole.
-    ///
-    /// The caller hands it a zeroed frame: `initialize` writes the seven words and nothing else,
-    /// so the rest of the frame, which [`WORDS`] says is reserved and must read as zero, is whatever
-    /// the frame held.
-    ///
-    /// The magic goes down **last**, with a release, so a reader that races the first publish sees
-    /// either a page it does not recognize (and reports unknown) or a fully initialized one. Never
-    /// a recognized page with garbage in it.
-    pub fn initialize(&self) {
-        // A compare-exchange of the magic for itself rather than a load: it answers the same
-        // question (is the magic already there?) and writes nothing new. A lone load here left the
-        // loom model of the first initialize with a single interleaving to check.
-        if self
-            .word(MAGIC_WORD_INDEX)
-            .compare_exchange(MAGIC_WORD, MAGIC_WORD, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            if self.word(CLAIM_WORD_INDEX).load(Ordering::Relaxed) == CLAIM_HELD {
-                // Release, as in `release`: the next writer's acquire in `take_claim` must see the
-                // publish count as this writer sees it, or it may fill the copy readers are using.
-                // That this writer sees the stopped one's last stores at all rests on the stop
-                // itself, which the restart is ordered after (BUGS).
-                self.word(CLAIM_WORD_INDEX)
-                    .store(CLAIM_FREE, Ordering::Release);
-            }
-            return;
-        }
-        self.word(PUBLISH_WORD_INDEX).store(0, Ordering::Relaxed);
-        self.word(CLAIM_WORD_INDEX)
-            .store(CLAIM_FREE, Ordering::Relaxed);
-        for copy in 0..2 {
-            self.word(STATE_WORD_INDEX[copy])
-                .store(State::UNKNOWN.0, Ordering::Relaxed);
-            self.word(OFFSET_WORD_INDEX[copy])
-                .store(0, Ordering::Relaxed);
-        }
-        // Release: a reader whose acquire load in `read` sees the magic sees every store above.
-        self.word(MAGIC_WORD_INDEX)
-            .store(MAGIC_WORD, Ordering::Release);
     }
 
     /// One consistent look at the page. Never blocks a writer, never waits on one, and never
@@ -441,6 +439,103 @@ impl ClockPage {
             generation,
         })
     }
+}
+
+/// **A writer's handle on the clock page**: the set authority. It carries
+/// [`initialize`](Self::initialize), [`publish`](Self::publish) and
+/// [`try_publish`](Self::try_publish), and [`read`](Self::read) for a writer that also reads.
+///
+/// A [`ClockPage`] only loads, so a process that maps the page read-only can hold one safely. A
+/// `ClockWriter` stores, so its constructor demands a read/write mapping: a value built over a
+/// read-only mapping would turn a safe call into a write the mapping does not allow.
+#[derive(Debug, Clone, Copy)]
+pub struct ClockWriter {
+    page: ClockPage,
+}
+
+impl ClockWriter {
+    /// Name the clock page mapped read/write at `page`, to write it.
+    ///
+    /// # Safety
+    ///
+    /// `page` must point at a mapped, 8-byte-aligned frame of [`WORDS`] words that is the clock
+    /// page, or a zeroed frame about to become one through [`initialize`](Self::initialize). The
+    /// mapping must allow reads and writes over the whole page, and it must stay mapped for as long
+    /// as this value is used.
+    pub const unsafe fn new(page: *mut [AtomicU64; WORDS]) -> Self {
+        ClockWriter {
+            page: ClockPage {
+                base: page.cast_const().cast(),
+            },
+        }
+    }
+
+    fn word(&self, i: usize) -> &AtomicU64 {
+        self.page.word(i)
+    }
+
+    /// One consistent look at the page, as [`ClockPage::read`] gives it.
+    pub fn read(&self) -> Reading {
+        self.page.read()
+    }
+
+    /// [`ClockPage`]'s single attempt at a reading, for the tests that race one against a writer.
+    #[cfg(test)]
+    fn read_once(&self) -> Option<Reading> {
+        self.page.read_once()
+    }
+
+    /// Stamp a fresh frame as a clock page in the unknown state. The writer does this at start,
+    /// before anyone else has a mapping on a fresh frame, so it needs no claim.
+    ///
+    /// **Calling it again is safe, and changes nothing a reader has seen.** A frame that already
+    /// carries the magic is a page a previous run of the writer stamped, and readers may already
+    /// map it, so it is left as it is: the publish count and both copies carry on, and a reader
+    /// comparing `generation` across a restart never sees it go backward. The one exception is a
+    /// claim left held by a writer that stopped inside a publish, which every later `publish` would
+    /// wait on forever. The caller is the only writer and the one before it has stopped, so this
+    /// gives the claim back. A copy that writer half filled is the spare one, which no reader is
+    /// using and the next publish fills whole.
+    ///
+    /// The caller hands it a zeroed frame: `initialize` writes the seven words and nothing else,
+    /// so the rest of the frame, which [`WORDS`] says is reserved and must read as zero, is whatever
+    /// the frame held.
+    ///
+    /// The magic goes down **last**, with a release, so a reader that races the first publish sees
+    /// either a page it does not recognize (and reports unknown) or a fully initialized one. Never
+    /// a recognized page with garbage in it.
+    pub fn initialize(&self) {
+        // A compare-exchange of the magic for itself rather than a load: it answers the same
+        // question (is the magic already there?) and writes nothing new. A lone load here left the
+        // loom model of the first initialize with a single interleaving to check.
+        if self
+            .word(MAGIC_WORD_INDEX)
+            .compare_exchange(MAGIC_WORD, MAGIC_WORD, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if self.word(CLAIM_WORD_INDEX).load(Ordering::Relaxed) == CLAIM_HELD {
+                // Release, as in `release`: the next writer's acquire in `take_claim` must see the
+                // publish count as this writer sees it, or it may fill the copy readers are using.
+                // That this writer sees the stopped one's last stores at all rests on the stop
+                // itself, which the restart is ordered after (BUGS).
+                self.word(CLAIM_WORD_INDEX)
+                    .store(CLAIM_FREE, Ordering::Release);
+            }
+            return;
+        }
+        self.word(PUBLISH_WORD_INDEX).store(0, Ordering::Relaxed);
+        self.word(CLAIM_WORD_INDEX)
+            .store(CLAIM_FREE, Ordering::Relaxed);
+        for copy in 0..2 {
+            self.word(STATE_WORD_INDEX[copy])
+                .store(State::UNKNOWN.0, Ordering::Relaxed);
+            self.word(OFFSET_WORD_INDEX[copy])
+                .store(0, Ordering::Relaxed);
+        }
+        // Release: a reader whose acquire load in `read` sees the magic sees every store above.
+        self.word(MAGIC_WORD_INDEX)
+            .store(MAGIC_WORD, Ordering::Release);
+    }
 
     /// Write a new state and offset. **This is the set authority**: it needs nothing but a
     /// read/write mapping, because being able to write the offset is what setting the clock means.
@@ -449,6 +544,42 @@ impl ClockPage {
     /// generation.
     pub fn publish(&self, new_state: State, offset_nanoseconds: u64) -> u64 {
         self.claim();
+        self.publish_claimed(new_state, offset_nanoseconds)
+    }
+
+    /// [`publish`](Self::publish), or `None` without waiting when another writer holds the claim.
+    /// A writer that must not wait on a stopped one (see the BUGS of [`ClockPage`]) calls this and
+    /// decides for itself what to do instead.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use core::sync::atomic::AtomicU64;
+    /// use clock_contract::{ClockWriter, State, WORDS};
+    ///
+    /// let frame = [const { AtomicU64::new(0) }; WORDS];
+    /// // SAFETY: `frame` is aligned and sized for the page by its type, an atomic may change
+    /// // through a shared reference, and the frame outlives the writer.
+    /// let writer = unsafe { ClockWriter::new(core::ptr::from_ref(&frame).cast_mut()) };
+    /// writer.initialize();
+    /// let generation = writer.publish(State::SET, 7);
+    /// // With no other writer holding the claim, it publishes at once.
+    /// assert_eq!(writer.try_publish(State::SET, 8), Some(generation + 1));
+    /// ```
+    #[doc(alias = "try_lock_write")]
+    pub fn try_publish(&self, new_state: State, offset_nanoseconds: u64) -> Option<u64> {
+        // A strong compare-exchange, not `take_claim`'s weak one: a weak one may fail with the
+        // claim free, and this would then give up on a claim nobody holds. Acquire on success for
+        // the reason `take_claim` gives.
+        self.word(CLAIM_WORD_INDEX)
+            .compare_exchange(CLAIM_FREE, CLAIM_HELD, Ordering::Acquire, Ordering::Relaxed)
+            .ok()?;
+        Some(self.publish_claimed(new_state, offset_nanoseconds))
+    }
+
+    /// Fill, flip and give the claim back, for a writer that holds the claim. Returns the new
+    /// generation.
+    fn publish_claimed(&self, new_state: State, offset_nanoseconds: u64) -> u64 {
         let generation = self.fill(new_state, offset_nanoseconds);
         self.flip(generation);
         self.release();
@@ -587,6 +718,21 @@ impl From<Operation> for u64 {
 }
 
 /// Build a request's first word: the opcode in the top byte, and the reserved bits zero.
+///
+/// # Examples
+///
+/// A proposer, which holds the endpoint and no mapping, builds the word:
+///
+/// ```
+/// use clock_contract::{NANOSECONDS_PER_SECOND, Operation, operation, request};
+///
+/// let word = request(Operation::PROPOSE);
+/// let proposed_unix_nanoseconds = 1_800_000_000 * NANOSECONDS_PER_SECOND;
+/// // The endpoint call carries `word` and `proposed_unix_nanoseconds`; the service reads the word.
+/// assert_eq!(Operation::decode(word), Ok(Operation::PROPOSE));
+/// assert_eq!(operation(word), Operation::PROPOSE);
+/// # let _ = proposed_unix_nanoseconds;
+/// ```
 pub const fn request(operation: Operation) -> u64 {
     (operation.0 as u64) << OPERATION_SHIFT
 }
@@ -776,73 +922,6 @@ pub mod policy {
     }
 }
 
-// ================================================================================================
-// The RTC bindings, named so the driver picks a register layout (or, for CMOS, a pair of I/O
-// ports) from what the machine said.
-// ================================================================================================
-
-/// **Which RTC the machine has**, discovered from the device tree's `compatible` (or, on `x86_64`,
-/// the complementary metal-oxide-semiconductor (CMOS) clock behind two fixed I/O ports) and passed
-/// to the clock service when it starts.
-///
-/// The service could have keyed the register layout off `target_arch`, which a serial console driver
-/// can do for its universal asynchronous receiver-transmitter (UART). It does not, because the
-/// RTC is where that shortcut runs out: the VisionFive 2 is riscv64 and has neither of these
-/// devices, so a driver keyed on the instruction set would compile clean and read garbage on the
-/// first real board. The binding is what the driver actually knows how to drive, so the binding is
-/// what it is told. `CMOS` names a register map behind two I/O ports rather than behind a page, and
-/// the service reads it the same way it reads the other two.
-#[doc(alias = "RTC")]
-pub mod real_time_clock {
-    /// The binding the clock service is told to drive. A value this crate does not name survives,
-    /// and a service that meets one drives no RTC.
-    #[repr(transparent)]
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-    pub struct Binding(u64);
-
-    impl Binding {
-        /// No RTC in the device tree. The clock service still runs and still serves proposals; it just
-        /// starts out not knowing what time it is, which is a state the contract has.
-        pub const NONE: Self = Self(0);
-        /// `arm,pl031`, QEMU `virt` on aarch64 at `0x9010000`. One 32-bit register at offset 0, `DR`,
-        /// reading **seconds** since the Unix epoch.
-        pub const PL031: Self = Self(1);
-        /// `google,goldfish-rtc`, QEMU `virt` on riscv64 at `0x101000`. Two 32-bit registers,
-        /// `TIME_LOW` at 0 and `TIME_HIGH` at 4, together **nanoseconds** since the Unix epoch. Read
-        /// `TIME_LOW` first: it latches `TIME_HIGH`, and reading them the other way round gives a value
-        /// that is correct except across the low word's wrap, which is a bug that shows up once every
-        /// four seconds and looks like a 4-second jump.
-        pub const GOLDFISH: Self = Self(2);
-        /// **The `x86_64` CMOS RTC**, a clock behind two fixed I/O ports, [`INDEX_PORT`] and
-        /// [`DATA_PORT`], with no page. `PL031` and `GOLDFISH` name a register layout the clock
-        /// service reads through a mapping it holds; this one names the two ports the service reads
-        /// through one grant that covers both, which must allow writes because x86's I/O permission
-        /// bitmap cannot permit `in` without `out`.
-        ///
-        /// Name and value provisional.
-        pub const CMOS: Self = Self(3);
-    }
-
-    impl From<u64> for Binding {
-        fn from(word: u64) -> Self {
-            Self(word)
-        }
-    }
-
-    impl From<Binding> for u64 {
-        fn from(binding: Binding) -> u64 {
-            binding.0
-        }
-    }
-
-    /// The CMOS index port: write a register number here before reaching it at [`DATA_PORT`].
-    /// The lower of the two ports a [`CMOS`](Binding::CMOS) binding's grant covers.
-    pub const INDEX_PORT: u16 = 0x70;
-
-    /// The CMOS data port: reads and writes the register [`INDEX_PORT`] last named.
-    pub const DATA_PORT: u16 = 0x71;
-}
-
 // The Kani proofs, compiled only by `cargo kani`.
 #[cfg(kani)]
 mod verification;
@@ -851,13 +930,14 @@ mod verification;
 mod tests {
     use super::*;
 
-    /// `buffer` read as a mapped [`ClockPage`] for the length of `f`, and the one place these tests
-    /// argue `ClockPage::new`'s contract. The page is lent to `f` by reference; a test that copied it
+    /// `buffer` written as a mapped [`ClockWriter`] for the length of `f`, and the one place these
+    /// tests argue `ClockWriter::new`'s contract. The page is lent to `f` by reference; a test that copied it
     /// out would break the argument, and none does.
-    fn with_page<R>(buffer: &[AtomicU64; WORDS], f: impl FnOnce(&ClockPage) -> R) -> R {
+    fn with_page<R>(buffer: &[AtomicU64; WORDS], f: impl FnOnce(&ClockWriter) -> R) -> R {
         // SAFETY: `buffer` is live, sized and aligned for the page by its type, and borrowed for
-        // the whole call, so it outlives every use of the page inside `f`.
-        f(&unsafe { ClockPage::new(buffer) })
+        // the whole call, so it outlives every use of the page inside `f`. Its words are atomics,
+        // which may change through a shared reference, so the pointer allows the writes.
+        f(&unsafe { ClockWriter::new(core::ptr::from_ref(buffer).cast_mut()) })
     }
 
     /// A time inside the sanity window, used as "now" by the policy tests.
@@ -1110,12 +1190,12 @@ mod tests {
     const WATCHDOG: std::time::Duration = std::time::Duration::from_secs(5);
 
     /// A page on a frame that lives for the rest of the test process, so threads can share it.
-    fn leaked_page() -> ClockPage {
+    fn leaked_page() -> ClockWriter {
         let frame: &'static [AtomicU64; WORDS] =
             Box::leak(Box::new([const { AtomicU64::new(0) }; WORDS]));
         // SAFETY: the frame is leaked, so it is live, sized and aligned for the page for the rest of
         // the process, which outlives every copy of the page.
-        unsafe { ClockPage::new(frame) }
+        unsafe { ClockWriter::new(core::ptr::from_ref(frame).cast_mut()) }
     }
 
     /// Run `f` on its own thread and end the whole test process if it has not returned within
@@ -1312,16 +1392,64 @@ mod tests {
         ];
         assert_eq!(statuses.map(u64::from), [0, 1, 2, 3, 4]);
         assert_eq!(u64::from(Status::from(7)), 7);
-        use real_time_clock::Binding;
-        let bindings = [
-            Binding::NONE,
-            Binding::PL031,
-            Binding::GOLDFISH,
-            Binding::CMOS,
-        ];
-        assert_eq!(bindings.map(u64::from), [0, 1, 2, 3]);
-        assert_eq!(u64::from(Binding::from(5)), 5);
-        assert_eq!(Binding::default(), Binding::NONE);
+    }
+
+    /// `try_publish` gives up while another writer holds the claim, leaves the page as it was,
+    /// and publishes as `publish` does once the claim is free.
+    #[test]
+    fn try_publish_gives_up_only_while_the_claim_is_held() {
+        let buffer = [const { AtomicU64::new(0) }; WORDS];
+        with_page(&buffer, |page| {
+            page.initialize();
+            assert_eq!(page.try_publish(State::SET, 7), Some(1));
+            buffer[CLAIM_WORD_INDEX].store(CLAIM_HELD, Ordering::Relaxed);
+            assert_eq!(page.try_publish(State::SYNCHRONIZED, 9), None);
+            assert_eq!(buffer[CLAIM_WORD_INDEX].load(Ordering::Relaxed), CLAIM_HELD);
+            let expected = Reading {
+                state: State::SET,
+                offset_nanoseconds: 7,
+                generation: 1,
+            };
+            assert_eq!(page.read(), expected);
+            buffer[CLAIM_WORD_INDEX].store(CLAIM_FREE, Ordering::Relaxed);
+            assert_eq!(page.try_publish(State::SYNCHRONIZED, 9), Some(2));
+            assert_eq!(buffer[CLAIM_WORD_INDEX].load(Ordering::Relaxed), CLAIM_FREE);
+            assert_eq!(page.read().state, State::SYNCHRONIZED);
+        });
+    }
+
+    /// A reading of an unknown clock gives no wall time, whatever its offset; a known one gives
+    /// the saturating sum.
+    #[test]
+    fn a_reading_gives_a_wall_time_only_when_the_clock_is_known() {
+        let mut reading = Reading {
+            offset_nanoseconds: NOW,
+            ..Reading::default()
+        };
+        assert_eq!(reading.wall_nanoseconds(5), None);
+        for state in [State::REAL_TIME_CLOCK, State::SET, State::SYNCHRONIZED] {
+            reading.state = state;
+            assert_eq!(reading.wall_nanoseconds(5), Some(NOW + 5));
+            assert_eq!(reading.wall_nanoseconds(u64::MAX), Some(u64::MAX));
+        }
+    }
+
+    /// The reply to `STATE` carries a state where a refusal carries its code, so no state may take
+    /// a value from -4095 to -1 as a two's-complement word, the refusal codes' range.
+    #[test]
+    fn no_state_takes_a_refusal_code() {
+        const FIRST_REFUSAL_CODE: u64 = -4095_i64 as u64;
+        for state in [
+            State::UNKNOWN,
+            State::REAL_TIME_CLOCK,
+            State::SET,
+            State::SYNCHRONIZED,
+        ] {
+            assert!(
+                u64::from(state) < FIRST_REFUSAL_CODE,
+                "{state:?} is a refusal code"
+            );
+        }
     }
 
     /// The frozen identity, written out as literals. A reader built against another value reads
@@ -1384,21 +1512,21 @@ mod interleavings {
     /// The crate's own `ClockPage` is a raw pointer into a shared page, which is exactly right for
     /// something two address spaces map and exactly wrong for a model checker, whose atomics carry
     /// per-execution state and cannot be conjured from an address. Leaking a real array of loom
-    /// atomics and pointing the ordinary `ClockPage` at it means **the algorithm under test is the
+    /// atomics and pointing the ordinary `ClockWriter` at it means **the algorithm under test is the
     /// algorithm that ships**: `read`, `publish` and `initialize` are not reimplemented here, only
     /// the addressing is. The leak is per model execution and is seven words wide.
     ///
     /// Every word starts as [`LEFTOVER`], not zero. A zeroed copy reads as `UNKNOWN` with offset
     /// zero, which is also what `initialize` writes, so on a zeroed frame a reader that got past
     /// the magic too early would read a plausible page and no harness could tell.
-    fn page() -> ClockPage {
+    fn page() -> ClockWriter {
         let words: &'static [AtomicU64; WORDS] =
             Box::leak(Box::new(core::array::from_fn(|_| AtomicU64::new(LEFTOVER))));
-        // SAFETY: `ClockPage::new` wants a mapped, 8-byte-aligned frame of at least `WORDS` words
+        // SAFETY: `ClockWriter::new` wants a mapped, 8-byte-aligned frame of at least `WORDS` words
         // that stays mapped for the value's life. A leaked array of exactly `WORDS` atomics is all
         // three: it is aligned by the type, it is never freed, and `word()` indexes it with the
         // same pointer arithmetic it would use on a frame.
-        unsafe { ClockPage::new(words) }
+        unsafe { ClockWriter::new(core::ptr::from_ref(words).cast_mut()) }
     }
 
     /// Runs `read` on a thread of its own, and hands back its handle.
@@ -1409,8 +1537,8 @@ mod interleavings {
     /// pending beside the writer, so every interleaving of the two is explored. Making the flip a
     /// relaxed store is caught this way and was missed the other way.
     fn spawn_reader<T: 'static>(
-        page: ClockPage,
-        read: impl FnOnce(ClockPage) -> T + 'static,
+        page: ClockWriter,
+        read: impl FnOnce(ClockWriter) -> T + 'static,
     ) -> thread::JoinHandle<T> {
         thread::spawn(move || read(page))
     }

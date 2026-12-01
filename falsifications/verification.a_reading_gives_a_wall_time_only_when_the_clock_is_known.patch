@@ -1,0 +1,19 @@
+Falsifies `clock_contract::verification::a_reading_gives_a_wall_time_only_when_the_clock_is_known`.
+
+The defect: `Reading::wall_nanoseconds` skips the state check, so an unknown clock reads as its
+offset plus uptime.
+
+Expected to fail: the harness's `assert!(reading.state != State::UNKNOWN)`.
+
+diff --git a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -307,7 +307,7 @@ impl Reading {
+     /// ```
+     #[doc(alias = "wall clock")]
+     pub const fn wall_nanoseconds(&self, monotonic_nanoseconds: u64) -> Option<u64> {
+-        if self.state.is_known() {
++        if true || self.state.is_known() {
+             Some(wall_nanoseconds(
+                 self.offset_nanoseconds,
+                 monotonic_nanoseconds,

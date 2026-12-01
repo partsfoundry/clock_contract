@@ -18,11 +18,24 @@ sentence beside it.
   `MAGIC_WORD` is the page's first word. Before, the page stored the word natively, and it read `10vKCOLC`
   on a little-endian target, so a reader built before this change reads a new page as no clock.
 - The state, status, opcode and clock-source words are types over their wire integers (`State`,
-  `Status`, `Operation`, `real_time_clock::Binding`), so a status cannot pass as a state. A value
+  `Status`, `Operation`), so a status cannot pass as a state. A value
   the crate does not name survives a read.
 - `request`, `operation` and `OPERATION_SHIFT` sit at the root, and `Operation::decode` refuses a
   request word that sets a reserved bit.
 - `ClockPage::new` takes a pointer to the page, not an address in a `u64`.
+- `ClockPage` only reads. The writer's methods, `initialize` and `publish`, move to a new type,
+  `ClockWriter`, whose `unsafe` constructor demands a read/write mapping of the whole page, so no
+  safe call writes through a read-only mapping.
+- `ClockWriter::try_publish` answers `None` instead of waiting when another writer holds the claim.
+- `Reading` is `#[non_exhaustive]`, and `Reading::default()` is how code outside the crate builds
+  one. `Reading::wall_nanoseconds` answers `None` while the clock is unknown, where the free
+  function would hand back uptime since 1970.
+- No state takes a value a refusal code takes, -4095 to -1 as a two's-complement word, and a
+  test pins it.
+- The `real_time_clock` module leaves the crate for the service that drives the hardware clock: no
+  page reader and no proposer reads its values, and the identity does not name it.
+- The crate page and the README carry an example that writes and reads a page, and one that
+  builds a request.
 
 ## BUGS
 
