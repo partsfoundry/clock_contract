@@ -17,7 +17,7 @@ sentence beside it.
 - `VERSION` is the pair 1.0 (`1 << 16`): the breaking part in the high half, the additions part
   held at zero. Before, it read as 0.1.
 - `MAGIC` is `*b"CLOCKv01"`, eight bytes that read the name in memory on every target, and
-  `MAGIC_WORD` is the page's first word. Before, the word was stored natively and read `10vKCOLC`
+  `MAGIC_WORD` is the page's first word. Before, the page stored the word natively, and it read `10vKCOLC`
   on a little-endian target, so a reader built before this change reads a new page as no clock.
 
 ## BUGS
