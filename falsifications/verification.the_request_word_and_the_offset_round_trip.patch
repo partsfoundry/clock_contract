@@ -1,18 +1,20 @@
 Falsifies `clock_contract::verification::the_request_word_and_the_offset_round_trip`.
 
-The defect: `propose::operation` shifts one bit too few, so the opcode comes back doubled.
+The defect: `Operation::decode` checks one reserved bit too few, so a word that sets bit 55 reads
+as a request.
 
-Expected to fail: the harness's `assert!(propose::operation(propose::request(opcode)) == opcode)`.
+Expected to fail: the harness's `assert!(Operation::decode(word).is_ok() == (reserved_bits == 0))`.
 
 diff --git a/src/lib.rs b/src/lib.rs
+index 2b3b858..8d13beb 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -468,7 +468,7 @@
-     /// The opcode of a request word. The low 56 bits are the request's to use, and nothing says
-     /// they are zero, so this discards them.
-     pub const fn operation(word: u64) -> u64 {
--        word >> OPERATION_SHIFT
-+        word >> (OPERATION_SHIFT - 1)
-     }
- 
-     /// `CALL(request(PROPOSE), proposed_unix_nanoseconds)`. Ask the service to move the wall clock to
+@@ -560,7 +560,7 @@ impl Operation {
+     ///
+     /// [`ReservedBitsSet`] when any of the low 56 bits is set. It carries those bits.
+     pub const fn decode(request_word: u64) -> Result<Self, ReservedBitsSet> {
+-        let reserved_bits = request_word & ((1 << OPERATION_SHIFT) - 1);
++        let reserved_bits = request_word & ((1 << (OPERATION_SHIFT - 1)) - 1);
+         if reserved_bits != 0 {
+             return Err(ReservedBitsSet { reserved_bits });
+         }
