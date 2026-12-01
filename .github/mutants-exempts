@@ -4,17 +4,16 @@
 # refused too, so this list can only shrink by a diff that says why.
 
 # The survivors below are the full set the mutation gate names on main; it reports no timeouts.
-
-src/lib.rs:49 # spin_hint only tells the processor it is in a wait loop; with the hint removed every loop still exits on the same condition
-src/lib.rs:620 # at equality both arms compare a zero step with a non-zero bound and fall through to ACCEPTED, so > and >= decide every input alike
-src/lib.rs:1128 # a loom model helper, compiled only under cfg(loom); its checker is the loom run, which cargo test never builds
-src/lib.rs:1148 # a loom model helper, compiled only under cfg(loom); its checker is the loom run, which cargo test never builds
-src/lib.rs:1161 # a loom model's reached flag, compiled only under cfg(loom); its checker is the loom run, which cargo test never builds
-src/lib.rs:1164 # a loom model's reached check, compiled only under cfg(loom); its checker is the loom run, which cargo test never builds
+src/lib.rs:71 # spin_hint only tells the processor it is in a wait loop; with the hint removed every loop still exits on the same condition
+src/lib.rs:1523 # a loom model helper, compiled only under cfg(loom); its checker is the loom run, which cargo test never builds
+src/lib.rs:1543 # a loom model helper, compiled only under cfg(loom); its checker is the loom run, which cargo test never builds
+src/lib.rs:1556 # a loom model's reached flag, compiled only under cfg(loom); its checker is the loom run, which cargo test never builds
+src/lib.rs:1559 # a loom model's reached check, compiled only under cfg(loom); its checker is the loom run, which cargo test never builds
 src/verification.rs:14 # a Kani harness body; its checker is cargo kani in the proofs workflow, and cargo test never runs it
 src/verification.rs:20 # a Kani harness line, compiled only under cfg(kani); its checker is cargo kani in the proofs workflow, and cargo test never builds it
 src/verification.rs:23 # a Kani harness line, compiled only under cfg(kani); its checker is cargo kani in the proofs workflow, and cargo test never builds it
 src/verification.rs:38 # a Kani harness line, compiled only under cfg(kani); its checker is cargo kani in the proofs workflow, and cargo test never builds it
-src/verification.rs:49 # a Kani harness line, compiled only under cfg(kani); its checker is cargo kani in the proofs workflow, and cargo test never builds it
 src/verification.rs:50 # a Kani harness line, compiled only under cfg(kani); its checker is cargo kani in the proofs workflow, and cargo test never builds it
-src/verification.rs:55 # a Kani harness line, compiled only under cfg(kani); its checker is cargo kani in the proofs workflow, and cargo test never builds it
+src/verification.rs:54 # a Kani harness line, compiled only under cfg(kani); its checker is cargo kani in the proofs workflow, and cargo test never builds it
+src/verification.rs:59 # a Kani harness line, compiled only under cfg(kani); its checker is cargo kani in the proofs workflow, and cargo test never builds it
+src/verification.rs:69 # a Kani harness line, compiled only under cfg(kani); its checker is cargo kani in the proofs workflow, and cargo test never builds it
