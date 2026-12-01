@@ -11,7 +11,7 @@
 //!
 //! # Identity
 //!
-//! The page's identity is frozen: [`MAGIC`] is the ASCII `CLOCKv01`, [`VERSION`] is 1 and
+//! The page's identity is frozen: [`MAGIC`] is the ASCII `CLOCKv01`, [`VERSION`] is 1.0 and
 //! [`INTERFACE_ID`] is 8. So is its layout: [`WORDS`] is seven 64-bit words, the magic, the
 //! publish count, the writers' claim, then the state and the offset of copy 0 and of copy 1, in
 //! that order. The id stays 8 for good. A layout break ships as a new magic and a new version
@@ -139,15 +139,26 @@ pub mod state {
 // The clock page: the read authority, and the set authority, are mappings of these fifty-six bytes.
 // ================================================================================================
 
-/// The page's first word, so a reader can tell a published clock page from a zeroed frame or from
-/// somebody else's page. ASCII `CLOCKv01`, big-endian in the source so it reads in a hex dump.
-pub const MAGIC: u64 = 0x434c_4f43_4b76_3031;
+/// The page's first eight bytes, so a reader can tell a published clock page from a zeroed frame or
+/// from somebody else's page. They read `CLOCKv01` in memory on every target, and the two digits
+/// are [`VERSION`]'s breaking part.
+pub const MAGIC: [u8; 8] = *b"CLOCKv01";
 
-/// The clock page layout's version, the digits [`MAGIC`] carries. A reader's check is the magic
-/// itself: a reader built against one generation reads a page of another as no clock page at all,
-/// and a break bumps this and re-mints the magic's digits in one change, which the changelog
-/// records.
-pub const VERSION: u32 = 1;
+/// [`MAGIC`] as the word the page's first atomic holds: its bytes in this target's order, so the
+/// bytes in memory are the magic's.
+pub const MAGIC_WORD: u64 = u64::from_ne_bytes(MAGIC);
+
+/// This interface's version, 1.0: the breaking part in bits 31 to 16, the additions part in bits 15
+/// to 0, held at zero, so any change a peer can see raises the breaking part. It covers every
+/// number a second party compiles in: the page's seven-word layout and [`MAGIC`], the [`state`]
+/// values, the [`propose`] request word and operations, the [`status`] codes, the [`policy`]
+/// bounds and the [`real_time_clock`] sources. `VERSION` rides in no message and on no page, only
+/// in the pair a program declares. A break raises the breaking part and re-mints the magic's
+/// digits in one change, which the changelog records.
+pub const VERSION: u32 = 1 << 16;
+
+// The magic's two digits are the breaking part.
+const _: () = assert!(((MAGIC[6] - b'0') as u32 * 10 + (MAGIC[7] - b'0') as u32) == VERSION >> 16);
 
 /// This interface's identity: 8, naming the clock page and its propose call. The number is this
 /// interface's for good: no other interface takes it, and a format change is a new version, never a
@@ -341,7 +352,7 @@ impl ClockPage {
         // loom model of the first initialize with a single interleaving to check.
         if self
             .word(MAGIC_WORD_INDEX)
-            .compare_exchange(MAGIC, MAGIC, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(MAGIC_WORD, MAGIC_WORD, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             if self.word(CLAIM_WORD_INDEX).load(Ordering::Relaxed) == CLAIM_HELD {
@@ -364,7 +375,8 @@ impl ClockPage {
                 .store(0, Ordering::Relaxed);
         }
         // Release: a reader whose acquire load in `read` sees the magic sees every store above.
-        self.word(MAGIC_WORD_INDEX).store(MAGIC, Ordering::Release);
+        self.word(MAGIC_WORD_INDEX)
+            .store(MAGIC_WORD, Ordering::Release);
     }
 
     /// One consistent look at the page. Never blocks a writer, never waits on one, and never
@@ -379,7 +391,7 @@ impl ClockPage {
             generation: 0,
         };
         // Acquire: pairs with the release store of the magic in `initialize`.
-        if self.word(MAGIC_WORD_INDEX).load(Ordering::Acquire) != MAGIC {
+        if self.word(MAGIC_WORD_INDEX).load(Ordering::Acquire) != MAGIC_WORD {
             return UNKNOWN;
         }
         loop {
@@ -1079,14 +1091,14 @@ mod tests {
         let words = || frame.each_ref().map(|w| w.load(Ordering::Relaxed));
         with_page(&frame, |page| {
             page.initialize();
-            assert_eq!(words(), [MAGIC, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(words(), [MAGIC_WORD, 0, 0, 0, 0, 0, 0]);
             page.publish(state::REAL_TIME_CLOCK, 7);
-            assert_eq!(words(), [MAGIC, 1, 0, 0, 0, state::REAL_TIME_CLOCK, 7]);
+            assert_eq!(words(), [MAGIC_WORD, 1, 0, 0, 0, state::REAL_TIME_CLOCK, 7]);
             page.publish(state::SYNCHRONIZED, 9);
             assert_eq!(
                 words(),
                 [
-                    MAGIC,
+                    MAGIC_WORD,
                     2,
                     0,
                     state::SYNCHRONIZED,
@@ -1155,8 +1167,9 @@ mod tests {
     /// with them, and the id never changes.
     #[test]
     fn the_identity_is_the_one_readers_were_built_against() {
-        assert_eq!(MAGIC.to_be_bytes(), *b"CLOCKv01");
-        assert_eq!(VERSION, 1);
+        assert_eq!(MAGIC, *b"CLOCKv01");
+        assert_eq!(MAGIC_WORD.to_ne_bytes(), *b"CLOCKv01");
+        assert_eq!(VERSION, 1 << 16);
         assert_eq!(INTERFACE_ID, 8);
     }
 

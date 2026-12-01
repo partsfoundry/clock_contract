@@ -26,9 +26,13 @@ epoch in a `u64`, which runs out in 2554.
   constants `MAGIC_WORD_INDEX`, `PUBLISH_WORD_INDEX`, `CLAIM_WORD_INDEX`, `STATE_WORD_INDEX` and
   `OFFSET_WORD_INDEX` give these indices. The publish
   count's low bit names the copy readers use. A frame without the magic reads as the unknown state.
-- The identity does not change: the magic `CLOCKv01`, `VERSION` 1, `INTERFACE_ID` 8 and the
-  seven-word layout above. A layout break ships as a new magic and version together, never a new id. `VERSION` (1) is the digits of the magic: a
-  reader built for one version reads another's page as no clock at all. A layout break bumps both.
+- The identity does not change: the magic `CLOCKv01`, `VERSION` 1.0 (`1 << 16`), `INTERFACE_ID` 8
+  and the seven-word layout above. `VERSION` is a pair, the breaking part in bits 31 to 16 and the
+  additions part, held at zero, in bits 15 to 0. It covers every number a peer compiles in: the
+  layout, the states, the propose words, the status codes, the policy bounds and the clock sources.
+  The magic's two digits are the breaking part, so a reader built for one version reads another's
+  page as no clock at all. A break raises both, never the id. `MAGIC` is eight bytes that read
+  `CLOCKv01` in memory on every target; `MAGIC_WORD` is the same bytes as the page's first word.
 - States (`state`): `UNKNOWN`, `REAL_TIME_CLOCK`, `SET`, `SYNCHRONIZED`. `UNKNOWN` is a real answer. A machine with no
   usable clock must say so; reporting 1970 plus uptime is the failure this contract exists to
   prevent.
