@@ -1261,6 +1261,7 @@ mod tests {
         assert_eq!(operation(u64::MAX), Operation::from(0xff));
         assert_eq!(u64::from(Operation::from(0xff)), 0xff);
         assert_eq!(u8::from(Operation::PROPOSE), 1);
+        assert_eq!(u8::from(Operation::STATE), 2);
     }
 
     /// A request word that sets a reserved bit is refused, and the error carries the bits; an
