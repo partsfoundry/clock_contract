@@ -337,12 +337,12 @@ impl Reading {
 /// so it never makes a reader retry. Writers exclude each other through a separate claim word,
 /// which readers never touch, so a writer that stops holding the claim blocks only later writers.
 ///
-/// This is the `timehands` ring of OpenBSD's and FreeBSD's `sys/kern/kern_tc.c` (`tc_windup`
-/// writes the record after the current one, readers such as `binuptime` check `th_generation`
-/// before and after) at two records, with the generation kept in one word rather than in each
-/// record. The fences sit where FreeBSD's `atomic_thread_fence_rel` and `atomic_thread_fence_acq`
-/// (OpenBSD's `membar_producer` and `membar_consumer`) sit. The orderings, and what each pairs
-/// with, are at the stores and loads below.
+/// This is the `timehands` ring of `sys/kern/kern_tc.c` in OpenBSD (revision 1.84) and FreeBSD
+/// (`f5f924ebd309`): `tc_windup` writes the record after the current one, readers such as
+/// `binuptime` check `th_generation` before and after. Here there are two records and one
+/// generation word. The fences sit where FreeBSD's `atomic_thread_fence_rel` and
+/// `atomic_thread_fence_acq` (OpenBSD's `membar_producer` and `membar_consumer`) sit. The
+/// orderings, and what each pairs with, are at the stores and loads below.
 ///
 /// # BUGS
 ///
@@ -618,12 +618,12 @@ impl ClockWriter {
         // that sees one of them. Those stores rewrite the copy that readers holding the count two
         // below `generation` read, and such a reader detects it only by finding the count moved.
         // This is the fence `tc_windup` in FreeBSD's `kern_tc.c` places after zeroing the
-        // record's `th_generation` and before copying into it (`atomic_thread_fence_rel`;
-        // OpenBSD's `membar_producer`). There the earlier access is a store; here the count is
-        // not rewritten before the fill, so it is the load above, and a release fence orders
-        // earlier loads as well as earlier stores ahead of the stores after it. The claim's
-        // acquire does not do this: an acquire orders later accesses after itself, not earlier
-        // accesses ahead of later ones.
+        // record's `th_generation` and before copying into it (`atomic_thread_fence_rel`; OpenBSD
+        // has `membar_producer`, which orders stores only). There the earlier access is a store;
+        // here the count is not rewritten before the fill, so it is the load above, and a release
+        // fence orders earlier loads as well as earlier stores ahead of the stores after it. The
+        // claim's acquire does not do this: an acquire orders later accesses after itself, not
+        // earlier accesses ahead of later ones.
         //
         // PAIR: the reader's `fence(Ordering::Acquire)` in `read_once`.
         fence(Ordering::Release);
